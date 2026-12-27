@@ -195,4 +195,11 @@ export interface SnifferStatusSnapshot {
   verifyDiff: StabilityDiffResult | null;
 }
 
+export type DefaultProcessListKind = 'ignored' | 'conflicting';
+
+export interface MergeDefaultsResult {
+  config: AppConfig;
+  addedCount: number;
+}
+
 export type NavTab = 'dashboard' | 'devices' | 'rules' | 'settings' | 'about';

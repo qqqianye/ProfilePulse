@@ -216,6 +216,7 @@ pub fn run() {
             commands::delete_rule,
             commands::update_default_bindings,
             commands::update_settings,
+            commands::merge_default_processes,
             commands::export_config_json,
             commands::import_config_json,
             commands::list_running_apps,

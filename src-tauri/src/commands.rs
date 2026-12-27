@@ -1,6 +1,9 @@
 use crate::config::{
-    default_config_dir, AppConfig, AppRule, DeviceConfig, HidPacket, RuleBinding, Settings,
+    default_config_dir, default_conflicting_processes, default_ignored_processes,
+    merge_missing_case_insensitive, AppConfig, AppRule, DeviceConfig, HidPacket, RuleBinding,
+    Settings,
 };
+use serde::{Deserialize, Serialize};
 use crate::hid::{ConnectedHidDevice, DispatchOutcome};
 use crate::logger;
 use crate::platform::{ConflictingDriverInfo, RunningAppInfo};
@@ -233,6 +236,48 @@ pub fn update_settings(
     runtime.update_config(cfg.clone())?;
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DefaultProcessListKind {
+    Ignored,
+    Conflicting,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeDefaultsResult {
+    pub config: AppConfig,
+    pub added_count: usize,
+}
+
+#[tauri::command]
+pub fn merge_default_processes(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    kind: DefaultProcessListKind,
+) -> Result<MergeDefaultsResult, String> {
+    let mut cfg = runtime.get_config();
+    let added_count = match kind {
+        DefaultProcessListKind::Ignored => merge_missing_case_insensitive(
+            &mut cfg.settings.ignored_processes,
+            default_ignored_processes(),
+        ),
+        DefaultProcessListKind::Conflicting => merge_missing_case_insensitive(
+            &mut cfg.settings.conflicting_processes,
+            default_conflicting_processes(),
+        ),
+    };
+    if added_count > 0 {
+        tracing::info!("Merged {added_count} default {:?} processes.", kind);
+        runtime.update_config(cfg.clone())?;
+        let _ = app.emit("runtime-updated", ());
+    }
+    Ok(MergeDefaultsResult {
+        config: cfg,
+        added_count,
+    })
 }
 
 #[tauri::command]

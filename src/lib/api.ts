@@ -5,8 +5,10 @@ import type {
   AppRule,
   ConflictingDriverInfo,
   ConnectedHidDevice,
+  DefaultProcessListKind,
   DeviceConfig,
   HidPacket,
+  MergeDefaultsResult,
   RuleBinding,
   RunningAppInfo,
   RuntimeSnapshot,
@@ -41,6 +43,8 @@ export const api = {
     invoke<AppConfig>('update_default_bindings', { bindings }),
 
   updateSettings: (settings: Settings) => invoke<AppConfig>('update_settings', { settings }),
+  mergeDefaultProcesses: (kind: DefaultProcessListKind) =>
+    invoke<MergeDefaultsResult>('merge_default_processes', { kind }),
   exportConfigJson: () => invoke<string>('export_config_json'),
   importConfigJson: (rawJson: string) => invoke<AppConfig>('import_config_json', { rawJson }),
 

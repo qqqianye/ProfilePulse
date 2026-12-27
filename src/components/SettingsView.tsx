@@ -26,36 +26,6 @@ interface SettingsViewProps {
   onToast: (msg: string, isError?: boolean) => void;
 }
 
-const DEFAULT_IGNORED_PROCESSES = [
-  'explorer.exe',
-  'ShellExperienceHost.exe',
-  'ShellHost.exe',
-  'SearchHost.exe',
-  'StartMenuExperienceHost.exe',
-  'LockApp.exe',
-  'Taskmgr.exe',
-  'dwm.exe',
-  'TabTip.exe',
-  'TextInputHost.exe',
-  'NVIDIAShare.exe',
-  'NVIDIANotification.exe',
-  'GameBar.exe',
-  'DiscordOverlayHelper.exe',
-  'DiscordOverlayHelper64.exe',
-  'OverwolfOverlayHelper.exe',
-  'OverwolfBrowser.exe',
-  'RadeonSoftware.exe',
-];
-
-const DEFAULT_CONFLICTING_PROCESSES = [
-  'lghub_agent.exe',
-  'RazerSynapse.exe',
-  'SynapseService.exe',
-  'iCUE.exe',
-  'SteelSeriesGG.exe',
-  'ArmouryCrate.exe',
-];
-
 const SERVICE_STATUS_LABEL: Record<WindowsServiceStatus, { text: string; cls: string }> = {
   running: { text: '运行中', cls: 'bg-emerald-50 text-emerald-700 ring-emerald-200' },
   stopped: { text: '已安装（未运行）', cls: 'bg-amber-50 text-amber-700 ring-amber-200' },
@@ -96,12 +66,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     refreshServiceStatus();
   }, []);
 
-  const persist = async (next: Settings, customToast?: string) => {
+  const persist = async (next: Settings) => {
     setDraft(next);
     try {
       const cfg = await api.updateSettings(next);
       onConfigChange(cfg);
-      onToast(customToast ?? '设置已保存');
+      onToast('设置已保存');
     } catch (e) {
       onToast(String(e), true);
     }
@@ -126,18 +96,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
   };
 
-  const handleMergeDefaultIgnored = () => {
-    const missing = DEFAULT_IGNORED_PROCESSES.filter(
-      (item) => !draft.ignoredProcesses.some((p) => p.toLowerCase() === item.toLowerCase())
-    );
-    if (missing.length === 0) {
-      onToast('已包含全部默认忽略进程');
-      return;
+  const handleMergeDefaultIgnored = async () => {
+    try {
+      const res = await api.mergeDefaultProcesses('ignored');
+      if (res.addedCount === 0) {
+        onToast('已包含全部默认忽略进程');
+        return;
+      }
+      setDraft(res.config.settings);
+      onConfigChange(res.config);
+      onToast(`已补充 ${res.addedCount} 个默认忽略进程`);
+    } catch (e) {
+      onToast(String(e), true);
     }
-    persist(
-      { ...draft, ignoredProcesses: [...draft.ignoredProcesses, ...missing] },
-      `已补充 ${missing.length} 个默认忽略进程`
-    );
   };
 
   const handleAddConflict = () => {
@@ -159,18 +130,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     });
   };
 
-  const handleMergeDefaultConflicts = () => {
-    const missing = DEFAULT_CONFLICTING_PROCESSES.filter(
-      (item) => !draft.conflictingProcesses.some((p) => p.toLowerCase() === item.toLowerCase())
-    );
-    if (missing.length === 0) {
-      onToast('已包含全部默认冲突提醒进程');
-      return;
+  const handleMergeDefaultConflicts = async () => {
+    try {
+      const res = await api.mergeDefaultProcesses('conflicting');
+      if (res.addedCount === 0) {
+        onToast('已包含全部默认冲突提醒进程');
+        return;
+      }
+      setDraft(res.config.settings);
+      onConfigChange(res.config);
+      onToast(`已补充 ${res.addedCount} 个默认冲突提醒进程`);
+    } catch (e) {
+      onToast(String(e), true);
     }
-    persist(
-      { ...draft, conflictingProcesses: [...draft.conflictingProcesses, ...missing] },
-      `已补充 ${missing.length} 个默认冲突提醒进程`
-    );
   };
 
   const handleInstallService = async () => {

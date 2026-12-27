@@ -281,15 +281,15 @@ pub fn default_config_path() -> PathBuf {
     default_config_dir().join("config.json")
 }
 
-fn merge_missing_case_insensitive(target: &mut Vec<String>, defaults: Vec<String>) -> bool {
-    let mut changed = false;
+pub fn merge_missing_case_insensitive(target: &mut Vec<String>, defaults: Vec<String>) -> usize {
+    let mut added = 0;
     for item in defaults {
         if !target.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
             target.push(item);
-            changed = true;
+            added += 1;
         }
     }
-    changed
+    added
 }
 
 pub fn load_config_from_path(path: &Path) -> Result<AppConfig, ConfigError> {
@@ -297,21 +297,9 @@ pub fn load_config_from_path(path: &Path) -> Result<AppConfig, ConfigError> {
         return Ok(AppConfig::default());
     }
     let raw = fs::read_to_string(path)?;
-    let mut cfg: AppConfig = serde_json::from_str(&raw)?;
+    let cfg: AppConfig = serde_json::from_str(&raw)?;
     if cfg.schema_version > CONFIG_SCHEMA_VERSION {
         return Err(ConfigError::UnsupportedSchema(cfg.schema_version));
-    }
-    if cfg.schema_version < CONFIG_SCHEMA_VERSION {
-        let _ = merge_missing_case_insensitive(
-            &mut cfg.settings.ignored_processes,
-            default_ignored_processes(),
-        );
-        let _ = merge_missing_case_insensitive(
-            &mut cfg.settings.conflicting_processes,
-            default_conflicting_processes(),
-        );
-        cfg.schema_version = CONFIG_SCHEMA_VERSION;
-        let _ = save_config_to_path(path, &cfg);
     }
     Ok(cfg)
 }
@@ -400,19 +388,24 @@ mod tests {
     }
 
     #[test]
-    fn schema_v1_migrates_new_default_ignored_processes() {
-        let dir = std::env::temp_dir().join(format!("profilepulse_mig_{}", std::process::id()));
-        let path = dir.join("config.json");
-        let mut old_cfg = AppConfig::default();
-        old_cfg.schema_version = 1;
-        old_cfg.settings.ignored_processes = vec!["explorer.exe".into(), "custom_tool.exe".into()];
-        save_config_to_path(&path, &old_cfg).unwrap();
+    fn merge_defaults_preserves_custom_and_dedups_case_insensitively() {
+        let mut list = vec!["EXPLORER.EXE".to_string(), "custom_tool.exe".to_string()];
+        let defaults = default_ignored_processes();
+        let expected_added = defaults.len() - 1;
 
-        let migrated = load_config_from_path(&path).unwrap();
-        assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
-        assert!(migrated.settings.ignored_processes.iter().any(|p| p == "custom_tool.exe"));
-        assert!(migrated.settings.ignored_processes.iter().any(|p| p == "NVIDIAShare.exe"));
-        assert!(migrated.settings.ignored_processes.iter().any(|p| p == "GameBar.exe"));
-        let _ = fs::remove_dir_all(&dir);
+        let added = merge_missing_case_insensitive(&mut list, defaults);
+        assert_eq!(added, expected_added);
+        assert!(list.iter().any(|p| p == "custom_tool.exe"));
+        assert!(list.iter().any(|p| p == "NVIDIAShare.exe"));
+        assert!(list.iter().any(|p| p == "GameBar.exe"));
+        assert_eq!(
+            list.iter()
+                .filter(|p| p.eq_ignore_ascii_case("explorer.exe"))
+                .count(),
+            1
+        );
+
+        let added_again = merge_missing_case_insensitive(&mut list, default_ignored_processes());
+        assert_eq!(added_again, 0);
     }
 }

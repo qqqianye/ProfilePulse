@@ -55,23 +55,33 @@ export const RulesView: React.FC<RulesViewProps> = ({
     setExtraInput('');
   };
 
-  const appendExtraPattern = (raw: string) => {
+  const appendExtraPattern = (
+    raw: string,
+    opts: { clearInput?: boolean; notifyDuplicate?: boolean } = {}
+  ) => {
     if (!editingRule) return;
+    const { clearInput = true, notifyDuplicate = false } = opts;
     const val = raw.trim();
-    if (!val) return;
+    if (!val) {
+      if (clearInput) setExtraInput('');
+      return;
+    }
     const current = editingRule.extraPatterns ?? [];
     const dup =
       editingRule.pattern.trim().toLowerCase() === val.toLowerCase() ||
       current.some((item) => item.toLowerCase() === val.toLowerCase());
     if (dup) {
-      setExtraInput('');
+      if (notifyDuplicate) {
+        onToast(`进程 ${val} 已在当前规则中`);
+      }
+      if (clearInput) setExtraInput('');
       return;
     }
     setEditingRule({
       ...editingRule,
       extraPatterns: [...current, val],
     });
-    setExtraInput('');
+    if (clearInput) setExtraInput('');
   };
 
   const removeExtraPattern = (target: string) => {
@@ -102,24 +112,24 @@ export const RulesView: React.FC<RulesViewProps> = ({
       seenDevices.add(b.deviceId);
     }
 
-    const baseExtras = (editingRule.extraPatterns ?? [])
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    const pendingExtra = extraInput.trim();
-    if (
-      pendingExtra &&
-      editingRule.pattern.trim().toLowerCase() !== pendingExtra.toLowerCase() &&
-      !baseExtras.some((item) => item.toLowerCase() === pendingExtra.toLowerCase())
-    ) {
-      baseExtras.push(pendingExtra);
+    const primaryPattern = editingRule.pattern.trim();
+    const seenExtras = new Set<string>([primaryPattern.toLowerCase()]);
+    const dedupedExtras: string[] = [];
+    for (const raw of [...(editingRule.extraPatterns ?? []), extraInput]) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (seenExtras.has(lower)) continue;
+      seenExtras.add(lower);
+      dedupedExtras.push(trimmed);
     }
 
     try {
       const cfg = await api.upsertRule({
         ...editingRule,
         name: editingRule.name.trim(),
-        pattern: editingRule.pattern.trim(),
-        extraPatterns: baseExtras,
+        pattern: primaryPattern,
+        extraPatterns: dedupedExtras,
         windowTitleContains: (editingRule.windowTitleContains ?? '').trim(),
         bindings: cleanBindings,
       });
@@ -380,7 +390,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      appendExtraPattern(extraInput);
+                      appendExtraPattern(extraInput, { clearInput: true, notifyDuplicate: true });
                     }
                   }}
                   placeholder={
@@ -391,7 +401,9 @@ export const RulesView: React.FC<RulesViewProps> = ({
                   className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
                 />
                 <button
-                  onClick={() => appendExtraPattern(extraInput)}
+                  onClick={() =>
+                    appendExtraPattern(extraInput, { clearInput: true, notifyDuplicate: true })
+                  }
                   className="flex shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-200"
                 >
                   <Plus className="h-3.5 w-3.5" />
@@ -547,8 +559,10 @@ export const RulesView: React.FC<RulesViewProps> = ({
                 name: editingRule.name || app.processName.replace(/\.exe$/i, ''),
                 pattern: value,
               });
+            } else if (!value.trim()) {
+              onToast('无法获取该进程的完整路径', true);
             } else {
-              appendExtraPattern(value);
+              appendExtraPattern(value, { clearInput: false, notifyDuplicate: true });
             }
             setPickerTarget(null);
           }}
