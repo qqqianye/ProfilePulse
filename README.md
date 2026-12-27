@@ -28,7 +28,7 @@ profilepulse/
 - **Windows 服务支持**：可在「系统设置」中一键注册或卸载 `ProfilePulseService` 系统服务，实现开机高权限自动启动；也支持命令行管理：
   - `ProfilePulse.exe --install-service`（需管理员权限）
   - `ProfilePulse.exe --uninstall-service`（需管理员权限）
-- **统一日志与导出**：所有关键运行状态、切换记录与错误信息统一写入 `%APPDATA%\ProfilePulse\logs\profilepulse.log`（限制单文件最大 1MB，最多保留 1 个），可在「状态总览」或「系统设置」中一键导出到指定位置。
+- **统一日志与导出**：所有关键运行状态、切换记录与错误信息统一写入 `%APPDATA%\ProfilePulse\logs\profilepulse.log`（限制单文件最大 1MB，最多保留 1 个），可在「系统设置」中一键导出到指定位置。
 
 ## 从源码构建
 
