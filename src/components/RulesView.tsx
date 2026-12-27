@@ -1,0 +1,373 @@
+import React, { useState } from 'react';
+import { AppWindow, Plus, Trash2 } from 'lucide-react';
+import { api } from '../lib/api';
+import type { AppConfig, AppRule, MatchType, RuleBinding } from '../types';
+import { ProcessPickerModal } from './ProcessPickerModal';
+
+interface RulesViewProps {
+  config: AppConfig;
+  onConfigChange: (cfg: AppConfig) => void;
+  onToast: (msg: string, isError?: boolean) => void;
+}
+
+export const RulesView: React.FC<RulesViewProps> = ({
+  config,
+  onConfigChange,
+  onToast,
+}) => {
+  const [showPicker, setShowPicker] = useState(false);
+  const [editingRule, setEditingRule] = useState<AppRule | null>(null);
+
+  const openNewRule = () => {
+    const defaultBinding: RuleBinding[] =
+      config.devices.length > 0
+        ? [
+            {
+              deviceId: config.devices[0].deviceId,
+              actionId: Object.keys(config.devices[0].actions)[0] ?? '',
+            },
+          ]
+        : [];
+    setEditingRule({
+      id: `rule_${Date.now()}`,
+      name: '',
+      matchType: 'processName',
+      pattern: '',
+      enabled: true,
+      bindings: defaultBinding,
+    });
+  };
+
+  const handleSaveRule = async () => {
+    if (!editingRule) return;
+    if (!editingRule.name.trim() || !editingRule.pattern.trim()) {
+      onToast('请填写规则名称与匹配进程', true);
+      return;
+    }
+    const cleanBindings = editingRule.bindings.filter((b) => b.deviceId && b.actionId);
+    if (cleanBindings.length === 0) {
+      onToast('请至少绑定一个设备动作', true);
+      return;
+    }
+    const seenDevices = new Set<string>();
+    for (const b of cleanBindings) {
+      if (seenDevices.has(b.deviceId)) {
+        onToast('同一条规则中每个设备只能绑定一个动作', true);
+        return;
+      }
+      seenDevices.add(b.deviceId);
+    }
+
+    try {
+      const cfg = await api.upsertRule({
+        ...editingRule,
+        name: editingRule.name.trim(),
+        pattern: editingRule.pattern.trim(),
+        bindings: cleanBindings,
+      });
+      onConfigChange(cfg);
+      setEditingRule(null);
+      onToast('规则已保存');
+    } catch (e) {
+      onToast(String(e), true);
+    }
+  };
+
+  const handleToggleRule = async (rule: AppRule) => {
+    try {
+      const cfg = await api.upsertRule({ ...rule, enabled: !rule.enabled });
+      onConfigChange(cfg);
+    } catch (e) {
+      onToast(String(e), true);
+    }
+  };
+
+  const handleDeleteRule = async (ruleId: string) => {
+    try {
+      const cfg = await api.deleteRule(ruleId);
+      onConfigChange(cfg);
+      onToast('规则已删除');
+    } catch (e) {
+      onToast(String(e), true);
+    }
+  };
+
+  const getDeviceName = (deviceId: string) =>
+    config.devices.find((d) => d.deviceId === deviceId)?.name ?? deviceId;
+
+  const unboundDevices = editingRule
+    ? config.devices.filter(
+        (d) => !editingRule.bindings.some((b) => b.deviceId === d.deviceId)
+      )
+    : [];
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-slate-900">应用规则</h1>
+          <p className="mt-1 text-xs text-slate-500">
+            按前台进程名或完整路径触发切换，单条规则可同时控制多个外设；各设备默认回退配置可在「设备与动作」页单独设置
+          </p>
+        </div>
+        <button
+          onClick={openNewRule}
+          disabled={config.devices.length === 0}
+          className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          新建规则
+        </button>
+      </div>
+
+      {/* Application Rules List */}
+      <section className="space-y-2.5">
+        <div className="text-xs font-semibold text-slate-600">
+          应用规则列表（{config.rules.length}）
+        </div>
+        {config.rules.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-xs text-slate-500">
+            暂无应用规则，点击右上角「新建规则」添加。
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {config.rules.map((rule) => (
+              <div
+                key={rule.id}
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-white p-4 shadow-sm ${
+                  rule.enabled ? 'border-slate-200' : 'border-slate-200/70 opacity-60'
+                }`}
+              >
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold text-slate-900">{rule.name}</span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                      {rule.matchType === 'processName' ? '进程名' : '完整路径'}
+                    </span>
+                    <span className="select-text truncate font-mono text-xs text-blue-700">
+                      {rule.pattern}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {rule.bindings.map((b, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded-md bg-blue-50 px-2 py-0.5 text-[11px] text-blue-700 ring-1 ring-blue-200"
+                      >
+                        {getDeviceName(b.deviceId)} → <span className="font-mono">{b.actionId}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => handleToggleRule(rule)}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ${
+                      rule.enabled
+                        ? 'bg-emerald-50 text-emerald-700 ring-emerald-200 hover:bg-emerald-100'
+                        : 'bg-slate-100 text-slate-600 ring-slate-200 hover:bg-slate-200'
+                    }`}
+                  >
+                    {rule.enabled ? '已启用' : '已停用'}
+                  </button>
+                  <button
+                    onClick={() => setEditingRule(rule)}
+                    className="rounded-lg bg-white px-2.5 py-1 text-xs text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    onClick={() => handleDeleteRule(rule.id)}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                    title="删除规则"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Rule Editor Modal */}
+      {editingRule && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-xl space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
+            <div className="text-sm font-semibold text-slate-900">编辑应用规则</div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs text-slate-600">规则名称</label>
+                <input
+                  value={editingRule.name}
+                  onChange={(e) => setEditingRule({ ...editingRule, name: e.target.value })}
+                  placeholder="例如：场景 A / 工作模式"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-600">匹配方式</label>
+                <select
+                  value={editingRule.matchType}
+                  onChange={(e) =>
+                    setEditingRule({ ...editingRule, matchType: e.target.value as MatchType })
+                  }
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500"
+                >
+                  <option value="processName">按进程名（推荐）</option>
+                  <option value="fullPath">按完整可执行文件路径</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs text-slate-600">目标进程</label>
+              <div className="flex gap-2">
+                <input
+                  value={editingRule.pattern}
+                  onChange={(e) => setEditingRule({ ...editingRule, pattern: e.target.value })}
+                  placeholder={
+                    editingRule.matchType === 'processName'
+                      ? '输入进程名，例如 app.exe'
+                      : '输入完整路径，例如 C:\\Program Files\\App\\app.exe'
+                  }
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
+                />
+                <button
+                  onClick={() => setShowPicker(true)}
+                  className="flex items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-200"
+                >
+                  <AppWindow className="h-3.5 w-3.5" />
+                  从运行中选择
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-medium text-slate-700">
+                  绑定设备动作（每个设备仅可绑定一个动作）
+                </label>
+                <button
+                  onClick={() => {
+                    const nextDev = unboundDevices[0];
+                    if (!nextDev) return;
+                    setEditingRule({
+                      ...editingRule,
+                      bindings: [
+                        ...editingRule.bindings,
+                        {
+                          deviceId: nextDev.deviceId,
+                          actionId: Object.keys(nextDev.actions)[0] ?? '',
+                        },
+                      ],
+                    });
+                  }}
+                  disabled={unboundDevices.length === 0}
+                  className="text-xs text-blue-600 hover:text-blue-700 disabled:cursor-not-allowed disabled:text-slate-400"
+                >
+                  {unboundDevices.length > 0 ? '+ 添加其他设备' : '所有设备已绑定'}
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {editingRule.bindings.map((binding, idx) => {
+                  const otherBoundIds = new Set(
+                    editingRule.bindings
+                      .filter((_, i) => i !== idx)
+                      .map((b) => b.deviceId)
+                  );
+                  const selectableDevices = config.devices.filter(
+                    (d) => d.deviceId === binding.deviceId || !otherBoundIds.has(d.deviceId)
+                  );
+                  const dev = config.devices.find((d) => d.deviceId === binding.deviceId);
+                  const actions = dev ? Object.keys(dev.actions) : [];
+                  return (
+                    <div key={idx} className="grid grid-cols-12 items-center gap-2">
+                      <select
+                        value={binding.deviceId}
+                        onChange={(e) => {
+                          const nextDev = config.devices.find((d) => d.deviceId === e.target.value);
+                          const copy = [...editingRule.bindings];
+                          copy[idx] = {
+                            deviceId: e.target.value,
+                            actionId: nextDev ? Object.keys(nextDev.actions)[0] ?? '' : '',
+                          };
+                          setEditingRule({ ...editingRule, bindings: copy });
+                        }}
+                        className="col-span-5 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-800 outline-none focus:border-blue-500"
+                      >
+                        {selectableDevices.map((d) => (
+                          <option key={d.deviceId} value={d.deviceId}>
+                            {d.name}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={binding.actionId}
+                        onChange={(e) => {
+                          const copy = [...editingRule.bindings];
+                          copy[idx] = { ...binding, actionId: e.target.value };
+                          setEditingRule({ ...editingRule, bindings: copy });
+                        }}
+                        className="col-span-6 rounded-lg border border-slate-300 bg-white px-2.5 py-2 font-mono text-xs text-slate-800 outline-none focus:border-blue-500"
+                      >
+                        {actions.map((a) => (
+                          <option key={a} value={a}>
+                            {a}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        onClick={() =>
+                          setEditingRule({
+                            ...editingRule,
+                            bindings: editingRule.bindings.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="col-span-1 flex justify-end text-slate-400 hover:text-rose-600"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setEditingRule(null)}
+                className="rounded-lg px-3.5 py-2 text-xs text-slate-600 hover:bg-slate-100"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleSaveRule}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
+              >
+                保存规则
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showPicker && editingRule && (
+        <ProcessPickerModal
+          onClose={() => setShowPicker(false)}
+          onSelect={(app) => {
+            setEditingRule({
+              ...editingRule,
+              name: editingRule.name || app.processName.replace(/\.exe$/i, ''),
+              pattern: editingRule.matchType === 'fullPath' ? app.exePath : app.processName,
+            });
+            setShowPicker(false);
+          }}
+        />
+      )}
+    </div>
+  );
+};

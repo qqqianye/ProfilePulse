@@ -1,0 +1,311 @@
+pub mod commands;
+pub mod config;
+pub mod engine;
+pub mod hid;
+pub mod logger;
+pub mod platform;
+pub mod runtime;
+pub mod sniffer;
+pub mod webview_sniffer;
+
+use crate::hid::HidApiExecutor;
+use crate::platform::create_default_platform;
+use crate::runtime::CoreRuntime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::MacosLauncher;
+
+const MAIN_WINDOW_LABEL: &str = "main";
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn show_dialog(title: &str, message: &str, is_error: bool) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    };
+
+    let title_w: Vec<u16> = OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let msg_w: Vec<u16> = OsStr::new(message)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let icon = if is_error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | icon,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_dialog(title: &str, message: &str, _is_error: bool) {
+    eprintln!("[{title}] {message}");
+}
+
+/// Dynamically construct (or focus) the main settings WebView window on demand.
+/// When closed by the user, the window is genuinely destroyed to keep background overhead minimal.
+pub fn open_or_focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        tracing::info!("Focused existing main window.");
+        return;
+    }
+
+    tracing::info!("Building main window...");
+    let builder = WebviewWindowBuilder::new(
+        app,
+        MAIN_WINDOW_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("ProfilePulse")
+    .inner_size(1080.0, 720.0)
+    .min_inner_size(920.0, 620.0)
+    .maximizable(false)
+    .visible(true)
+    .focused(true)
+    .center();
+
+    let build_res = match Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+        Ok(icon) => builder.icon(icon).and_then(|b| b.build()),
+        Err(_) => builder.build(),
+    };
+
+    match build_res {
+        Ok(win) => {
+            let win_for_events = win.clone();
+            win.on_window_event(move |event| {
+                if let WindowEvent::Resized(_) = event {
+                    if win_for_events.is_minimized().unwrap_or(false) {
+                        tracing::info!("Main window minimized; destroying window to tray.");
+                        let w = win_for_events.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = w.destroy();
+                        });
+                    }
+                }
+            });
+            let _ = win.show();
+            let _ = win.set_focus();
+            tracing::info!("Main window opened.");
+        }
+        Err(e) => {
+            let err_msg = format!(
+                "无法创建主窗口：{e}\n\n请确认程序同目录存在 WebView2Loader.dll，且系统已安装 Microsoft Edge WebView2 Runtime。"
+            );
+            tracing::error!("Failed to build main window: {e}");
+            show_dialog("ProfilePulse 启动失败", &err_msg, true);
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    logger::init_logging();
+
+    let args: Vec<String> = std::env::args().collect();
+
+    // Handle Windows Service modes before initializing Tauri UI/tray.
+    #[cfg(target_os = "windows")]
+    {
+        if args.iter().any(|a| a == "--service") {
+            tracing::info!("Starting in Windows Service mode...");
+            if let Err(e) = platform::windows_service::run_windows_service_dispatcher() {
+                tracing::error!("Windows service dispatcher failed: {e}");
+            }
+            return;
+        }
+        if args.iter().any(|a| a == "--install-service") {
+            match platform::windows_service::install_and_start_service() {
+                Ok(()) => show_dialog(
+                    "ProfilePulse",
+                    "Windows 服务已注册并启动，后续将在开机登录时自动运行。",
+                    false,
+                ),
+                Err(e) => {
+                    tracing::error!("Install service failed: {e}");
+                    show_dialog("ProfilePulse 服务注册失败", &e, true);
+                }
+            }
+            return;
+        }
+        if args.iter().any(|a| a == "--uninstall-service") {
+            match platform::windows_service::uninstall_service() {
+                Ok(()) => show_dialog("ProfilePulse", "Windows 服务已停止并卸载。", false),
+                Err(e) => {
+                    tracing::error!("Uninstall service failed: {e}");
+                    show_dialog("ProfilePulse 服务卸载失败", &e, true);
+                }
+            }
+            return;
+        }
+    }
+
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("ProfilePulse 发生未预期错误：\n{info}");
+        tracing::error!("PANIC: {info}");
+        show_dialog("ProfilePulse 运行异常", &msg, true);
+    }));
+
+    tracing::info!("ProfilePulse starting (args={:?})", args);
+
+    let (fg_watcher, wake_monitor, sys_inspector) = create_default_platform();
+    let hid_executor = Arc::new(HidApiExecutor::new());
+    let core_runtime = Arc::new(CoreRuntime::new(
+        hid_executor,
+        fg_watcher,
+        wake_monitor,
+        sys_inspector,
+    ));
+
+    let started_silent = args.iter().any(|a| a == "--minimized" || a == "--autostart");
+    let runtime_for_setup = Arc::clone(&core_runtime);
+    let runtime_for_tray = Arc::clone(&core_runtime);
+
+    let app_result = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tracing::info!("Second instance detected; focusing main window.");
+            open_or_focus_main_window(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
+        .plugin(tauri_plugin_dialog::init())
+        .manage(core_runtime)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_runtime_snapshot,
+            commands::get_config,
+            commands::set_paused,
+            commands::clear_logs,
+            commands::get_log_file_path,
+            commands::export_logs_to_path,
+            commands::get_windows_service_status,
+            commands::install_windows_service,
+            commands::uninstall_windows_service,
+            commands::upsert_device,
+            commands::delete_device,
+            commands::upsert_rule,
+            commands::delete_rule,
+            commands::update_default_bindings,
+            commands::update_settings,
+            commands::export_config_json,
+            commands::import_config_json,
+            commands::list_running_apps,
+            commands::list_connected_hid_devices,
+            commands::detect_conflicting_drivers,
+            commands::get_config_dir_path,
+            commands::open_config_directory,
+            commands::test_device_action,
+            commands::test_raw_packets,
+            commands::open_sniffer_browser,
+            commands::close_sniffer_browser,
+            commands::is_sniffer_browser_open,
+            commands::sniffer_start_recording,
+            commands::sniffer_reset,
+            commands::sniffer_get_status,
+            commands::sniffer_select_recent_packet,
+            commands::sniffer_inject_test_packet,
+        ])
+        .setup(move |app| {
+            let open_item = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
+            let toggle_item =
+                MenuItem::with_id(app, "toggle_pause", "暂停自动切换", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+
+            let menu = Menu::with_items(app, &[&open_item, &toggle_item, &quit_item])?;
+
+            let toggle_handle = toggle_item.clone();
+            let rt_menu = Arc::clone(&runtime_for_tray);
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .tooltip("ProfilePulse - 外设配置自动切换")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "open" => open_or_focus_main_window(app),
+                    "toggle_pause" => {
+                        let next_paused = !rt_menu.is_paused();
+                        rt_menu.set_paused(next_paused);
+                        let _ = toggle_handle.set_text(if next_paused {
+                            "恢复自动切换"
+                        } else {
+                            "暂停自动切换"
+                        });
+                        let _ = app.emit("runtime-updated", ());
+                    }
+                    "quit" => {
+                        tracing::info!("User selected Quit from tray menu.");
+                        ALLOW_EXIT.store(true, Ordering::SeqCst);
+                        rt_menu.foreground_watcher.stop();
+                        rt_menu.wake_monitor.stop();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        open_or_focus_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Ok(icon) = Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+                tray_builder = tray_builder.icon(icon);
+            } else if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+            tracing::info!("System tray icon initialized.");
+
+            runtime_for_setup.start_background_loop(app.handle().clone());
+
+            if !started_silent {
+                open_or_focus_main_window(app.handle());
+            }
+
+            Ok(())
+        })
+        .build(tauri::generate_context!());
+
+    let app = match app_result {
+        Ok(app) => app,
+        Err(e) => {
+            let msg = format!("ProfilePulse 初始化失败：\n{e}");
+            tracing::error!("Failed to build Tauri app: {e}");
+            show_dialog("ProfilePulse 启动失败", &msg, true);
+            return;
+        }
+    };
+
+    app.run(|_app_handle, event| {
+        if let RunEvent::ExitRequested { api, .. } = event {
+            if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                tracing::info!("Main window closed; keeping tray process resident.");
+                api.prevent_exit();
+            }
+        }
+    });
+}

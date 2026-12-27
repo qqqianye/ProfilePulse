@@ -1,0 +1,415 @@
+use crate::config::{
+    default_config_dir, AppConfig, AppRule, DeviceConfig, HidPacket, RuleBinding, Settings,
+};
+use crate::hid::{ConnectedHidDevice, DispatchOutcome};
+use crate::logger;
+use crate::platform::{ConflictingDriverInfo, RunningAppInfo};
+use crate::runtime::{CoreRuntime, RuntimeSnapshot};
+use crate::sniffer::{CapturedRawPacket, SnifferStatusSnapshot};
+use crate::webview_sniffer;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_autostart::ManagerExt;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+pub fn get_runtime_snapshot(runtime: State<'_, Arc<CoreRuntime>>) -> RuntimeSnapshot {
+    runtime.snapshot()
+}
+
+#[tauri::command]
+pub fn get_config(runtime: State<'_, Arc<CoreRuntime>>) -> AppConfig {
+    runtime.get_config()
+}
+
+#[tauri::command]
+pub fn set_paused(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    paused: bool,
+) -> RuntimeSnapshot {
+    runtime.set_paused(paused);
+    let _ = app.emit("runtime-updated", ());
+    runtime.snapshot()
+}
+
+#[tauri::command]
+pub fn clear_logs(app: AppHandle, runtime: State<'_, Arc<CoreRuntime>>) {
+    tracing::info!("Switch log ring buffer cleared by user.");
+    runtime.logs.lock().unwrap().clear();
+    let _ = app.emit("runtime-updated", ());
+}
+
+#[tauri::command]
+pub fn get_log_file_path() -> String {
+    logger::default_log_file_path()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[tauri::command]
+pub fn export_logs_to_path(dest_path: String) -> Result<String, String> {
+    let path = PathBuf::from(dest_path.trim());
+    let bytes = logger::export_logs_to_path(&path)?;
+    tracing::info!("Exported application log ({bytes} bytes) to {:?}", path);
+    Ok(format!("日志已导出到 {}（{} 字节）", path.display(), bytes))
+}
+
+#[tauri::command]
+pub fn get_windows_service_status() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::windows_service::query_service_status()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "unsupported".to_string()
+    }
+}
+
+#[tauri::command]
+pub async fn install_windows_service() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tracing::info!("User requested Windows service installation.");
+        crate::platform::windows_service::request_install_service_elevated()?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        Ok("已请求管理员权限注册并启动 Windows 服务".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("当前操作系统不支持 Windows 服务".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn uninstall_windows_service() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tracing::info!("User requested Windows service uninstallation.");
+        crate::platform::windows_service::request_uninstall_service_elevated()?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        Ok("已请求管理员权限停止并卸载 Windows 服务".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("当前操作系统不支持 Windows 服务".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn upsert_device(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    device: DeviceConfig,
+) -> Result<AppConfig, String> {
+    tracing::info!("Upserting device '{}' ({})", device.name, device.device_id);
+    let mut cfg = runtime.get_config();
+    if let Some(existing) = cfg
+        .devices
+        .iter_mut()
+        .find(|d| d.device_id == device.device_id)
+    {
+        *existing = device;
+    } else {
+        cfg.devices.push(device);
+    }
+    runtime.update_config(cfg.clone())?;
+    let _ = app.emit("runtime-updated", ());
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn delete_device(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    device_id: String,
+) -> Result<AppConfig, String> {
+    tracing::info!("Deleting device '{device_id}'");
+    let mut cfg = runtime.get_config();
+    cfg.devices.retain(|d| d.device_id != device_id);
+    for rule in &mut cfg.rules {
+        rule.bindings.retain(|b| b.device_id != device_id);
+    }
+    cfg.default_bindings.retain(|b| b.device_id != device_id);
+    runtime.hid_manager.lock().unwrap().reset_device_state(&device_id);
+    runtime.update_config(cfg.clone())?;
+    let _ = app.emit("runtime-updated", ());
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn upsert_rule(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    rule: AppRule,
+) -> Result<AppConfig, String> {
+    tracing::info!("Upserting rule '{}' (pattern={})", rule.name, rule.pattern);
+    let mut cfg = runtime.get_config();
+    if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
+        *existing = rule;
+    } else {
+        cfg.rules.push(rule);
+    }
+    runtime.update_config(cfg.clone())?;
+    let _ = app.emit("runtime-updated", ());
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn delete_rule(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    rule_id: String,
+) -> Result<AppConfig, String> {
+    tracing::info!("Deleting rule '{rule_id}'");
+    let mut cfg = runtime.get_config();
+    cfg.rules.retain(|r| r.id != rule_id);
+    runtime.update_config(cfg.clone())?;
+    let _ = app.emit("runtime-updated", ());
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn update_default_bindings(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    bindings: Vec<RuleBinding>,
+) -> Result<AppConfig, String> {
+    tracing::info!("Updating default fallback bindings ({} items)", bindings.len());
+    let mut cfg = runtime.get_config();
+    cfg.default_bindings = bindings;
+    runtime.update_config(cfg.clone())?;
+    let _ = app.emit("runtime-updated", ());
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn update_settings(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    settings: Settings,
+) -> Result<AppConfig, String> {
+    let autostart_mgr = app.autolaunch();
+    if settings.autostart {
+        let _ = autostart_mgr.enable();
+    } else {
+        let _ = autostart_mgr.disable();
+    }
+
+    let mut cfg = runtime.get_config();
+    cfg.settings = settings;
+    runtime.update_config(cfg.clone())?;
+    let _ = app.emit("runtime-updated", ());
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub fn export_config_json(runtime: State<'_, Arc<CoreRuntime>>) -> Result<String, String> {
+    serde_json::to_string_pretty(&runtime.get_config()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_config_json(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    raw_json: String,
+) -> Result<AppConfig, String> {
+    let parsed: AppConfig =
+        serde_json::from_str(&raw_json).map_err(|e| format!("配置 JSON 格式无效: {e}"))?;
+    runtime.update_config(parsed.clone())?;
+    let _ = app.emit("runtime-updated", ());
+    Ok(parsed)
+}
+
+#[tauri::command]
+pub fn list_running_apps(runtime: State<'_, Arc<CoreRuntime>>) -> Vec<RunningAppInfo> {
+    runtime.system_inspector.list_running_apps()
+}
+
+#[tauri::command]
+pub fn list_connected_hid_devices(
+    runtime: State<'_, Arc<CoreRuntime>>,
+) -> Result<Vec<ConnectedHidDevice>, String> {
+    runtime
+        .hid_executor
+        .enumerate_devices()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn detect_conflicting_drivers(
+    runtime: State<'_, Arc<CoreRuntime>>,
+) -> Vec<ConflictingDriverInfo> {
+    let cfg = runtime.get_config();
+    runtime
+        .system_inspector
+        .detect_conflicting_drivers(&cfg.settings.conflicting_processes)
+}
+
+#[tauri::command]
+pub fn get_config_dir_path() -> String {
+    default_config_dir().to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+pub fn open_config_directory(runtime: State<'_, Arc<CoreRuntime>>) -> Result<(), String> {
+    runtime.system_inspector.open_directory(&default_config_dir())
+}
+
+#[tauri::command]
+pub async fn test_device_action(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    device_id: String,
+    action_id: String,
+) -> Result<String, String> {
+    tracing::info!("Testing device action: device={device_id} action={action_id}");
+    if webview_sniffer::close_sniffer_window(&app) {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+    }
+
+    let cfg = runtime.get_config();
+    let dev = cfg
+        .devices
+        .iter()
+        .find(|d| d.device_id == device_id)
+        .cloned()
+        .ok_or_else(|| format!("未找到设备 '{device_id}'"))?;
+
+    let mut mgr = runtime.hid_manager.lock().unwrap();
+    let outcome = mgr.apply_action(&dev, &action_id, true, runtime.hid_executor.as_ref());
+    drop(mgr);
+    let _ = app.emit("runtime-updated", ());
+
+    match outcome {
+        DispatchOutcome::Applied {
+            transport,
+            packets_sent,
+        } => Ok(format!("测试成功：通过 {transport} 发送 {packets_sent} 条报文")),
+        DispatchOutcome::DeferredPending { reason } => Err(format!(
+            "发送失败（设备可能未连接、休眠中或被其他程序占用）：{reason}"
+        )),
+        DispatchOutcome::ActionMissing => Err(format!("动作 '{action_id}' 不存在")),
+        DispatchOutcome::SkippedIdempotent => Ok("状态一致".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn test_raw_packets(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    vid: String,
+    pid: String,
+    usage_page: String,
+    usage: String,
+    packets: Vec<HidPacket>,
+) -> Result<String, String> {
+    tracing::info!("Testing raw packets: vid={vid} pid={pid} count={}", packets.len());
+    if webview_sniffer::close_sniffer_window(&app) {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+    }
+
+    let matcher = crate::config::HidMatcher {
+        transport: "sniffer-test".into(),
+        vid,
+        pid,
+        usage_page,
+        usage,
+    };
+
+    let stats = runtime
+        .hid_executor
+        .send_packets(&[matcher], &packets)
+        .map_err(|e| format!("测试发送失败：{e}"))?;
+
+    Ok(format!("测试成功：已发送 {} 条报文", stats.packets_sent))
+}
+
+#[tauri::command]
+pub async fn open_sniffer_browser(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    url: String,
+) -> Result<(), String> {
+    webview_sniffer::open_sniffer_window(&app, Arc::clone(runtime.inner()), &url).await
+}
+
+#[tauri::command]
+pub async fn close_sniffer_browser(app: AppHandle) -> bool {
+    webview_sniffer::close_sniffer_window(&app)
+}
+
+#[tauri::command]
+pub async fn is_sniffer_browser_open(app: AppHandle) -> bool {
+    webview_sniffer::is_sniffer_window_open(&app)
+}
+
+#[tauri::command]
+pub fn sniffer_select_recent_packet(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    index: usize,
+) -> SnifferStatusSnapshot {
+    let mut session = runtime.sniffer.lock().unwrap();
+    let _ = session.select_recent_packet(index);
+    let snap = session.snapshot();
+    drop(session);
+    let _ = app.emit("sniffer-updated", ());
+    snap
+}
+
+#[tauri::command]
+pub fn sniffer_start_recording(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    is_verification_pass: bool,
+) -> SnifferStatusSnapshot {
+    tracing::info!("Sniffer recording started (verification={is_verification_pass})");
+    let mut session = runtime.sniffer.lock().unwrap();
+    session.start_recording(now_epoch_ms(), is_verification_pass);
+    let snap = session.snapshot();
+    drop(session);
+    let _ = app.emit("sniffer-updated", ());
+    snap
+}
+
+#[tauri::command]
+pub fn sniffer_reset(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+) -> SnifferStatusSnapshot {
+    let mut session = runtime.sniffer.lock().unwrap();
+    session.reset();
+    let snap = session.snapshot();
+    drop(session);
+    let _ = app.emit("sniffer-updated", ());
+    snap
+}
+
+#[tauri::command]
+pub fn sniffer_get_status(runtime: State<'_, Arc<CoreRuntime>>) -> SnifferStatusSnapshot {
+    runtime.sniffer.lock().unwrap().snapshot()
+}
+
+#[tauri::command]
+pub fn sniffer_inject_test_packet(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    packet: CapturedRawPacket,
+) -> SnifferStatusSnapshot {
+    let mut session = runtime.sniffer.lock().unwrap();
+    let _ = session.ingest_packet(packet);
+    let snap = session.snapshot();
+    drop(session);
+    let _ = app.emit("sniffer-updated", ());
+    snap
+}

@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Strict capabilities granted ONLY to the main settings window; never granted to the external WebHID sniffer window.","local":true,"windows":["main"],"permissions":["core:default","autostart:default","dialog:default"]}}
