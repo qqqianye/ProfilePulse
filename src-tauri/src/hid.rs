@@ -204,6 +204,14 @@ impl HidDispatchManager {
         self.states.remove(device_id);
     }
 
+    /// Clear cached `actual_action` on all devices (e.g. after Windows sleep resume or session unlock)
+    /// so the next profile sync re-sends packets even if the desired action name has not changed.
+    pub fn invalidate_actual_states(&mut self) {
+        for state in self.states.values_mut() {
+            state.actual_action = None;
+        }
+    }
+
     /// Execute an action on a device with idempotency check and sleep-to-pending fallback.
     pub fn apply_action(
         &mut self,

@@ -195,6 +195,7 @@ pub fn run() {
             commands::get_runtime_snapshot,
             commands::get_config,
             commands::set_paused,
+            commands::set_locked_rule,
             commands::clear_logs,
             commands::get_log_file_path,
             commands::export_logs_to_path,

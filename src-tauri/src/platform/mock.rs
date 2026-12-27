@@ -11,17 +11,20 @@ use tokio::sync::mpsc;
 /// Mock foreground watcher used on non-Windows platforms and in unit tests.
 pub struct MockForegroundWatcher {
     tx: Mutex<Option<mpsc::UnboundedSender<ForegroundApp>>>,
+    last_app: Mutex<Option<ForegroundApp>>,
 }
 
 impl MockForegroundWatcher {
     pub fn new() -> Self {
         Self {
             tx: Mutex::new(None),
+            last_app: Mutex::new(None),
         }
     }
 
     #[allow(dead_code)]
     pub fn emit(&self, app: ForegroundApp) {
+        *self.last_app.lock().unwrap() = Some(app.clone());
         if let Some(tx) = self.tx.lock().unwrap().as_ref() {
             let _ = tx.send(app);
         }
@@ -38,6 +41,10 @@ impl ForegroundWatcher for MockForegroundWatcher {
     fn start(&self, tx: mpsc::UnboundedSender<ForegroundApp>) -> Result<(), String> {
         *self.tx.lock().unwrap() = Some(tx);
         Ok(())
+    }
+
+    fn query_current_foreground(&self) -> Option<ForegroundApp> {
+        self.last_app.lock().unwrap().clone()
     }
 
     fn stop(&self) {

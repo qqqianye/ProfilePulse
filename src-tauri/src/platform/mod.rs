@@ -29,11 +29,13 @@ pub struct ConflictingDriverInfo {
 pub enum WakeSignal {
     MouseInput,
     DeviceChange,
+    SessionResumed,
 }
 
 /// Platform abstraction for event-driven foreground window observation.
 pub trait ForegroundWatcher: Send + Sync {
     fn start(&self, tx: mpsc::UnboundedSender<ForegroundApp>) -> Result<(), String>;
+    fn query_current_foreground(&self) -> Option<ForegroundApp>;
     fn stop(&self);
 }
 

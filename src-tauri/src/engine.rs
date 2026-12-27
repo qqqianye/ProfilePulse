@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, MatchType, RuleBinding};
+use crate::config::{AppConfig, AppRule, MatchType, RuleBinding};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -10,8 +10,8 @@ pub struct ForegroundApp {
     pub exe_path: String,
     pub window_title: Option<String>,
     pub timestamp_ms: u64,
-    /// True for Windows task switcher (Alt+Tab), taskbar, or shell overlays.
-    /// Holding Alt+Tab for any duration keeps the current profile intact.
+    /// True for Windows task switcher (Alt+Tab), taskbar, floating tool windows, or shell overlays.
+    /// Holding Alt+Tab or hovering floating overlays keeps the current profile intact.
     #[serde(default)]
     pub is_transient: bool,
 }
@@ -49,7 +49,7 @@ struct PendingFallback {
 }
 
 /// Asymmetric debounce and transient window filter state machine.
-/// - Transient overlays (Alt+Tab task switcher) and ignored processes: keep current profile untouched indefinitely.
+/// - Transient overlays (Alt+Tab task switcher, tool windows) and ignored processes: keep current profile untouched indefinitely.
 /// - Matched app rules: trigger immediately and cancel any pending fallback.
 /// - Unmatched real apps: wait `fallback_debounce_ms` before falling back to default profile.
 #[derive(Debug, Default)]
@@ -130,6 +130,10 @@ impl DebounceStateMachine {
         }
     }
 
+    pub fn clear_pending(&mut self) {
+        self.pending_fallback = None;
+    }
+
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.pending_fallback.as_ref().map(|p| p.deadline_ms)
     }
@@ -148,40 +152,103 @@ fn extract_filename(path_or_name: &str) -> String {
     norm.rsplit('\\').next().unwrap_or(&norm).to_string()
 }
 
+fn rule_patterns(rule: &AppRule) -> impl Iterator<Item = &str> {
+    std::iter::once(rule.pattern.as_str()).chain(rule.extra_patterns.iter().map(|s| s.as_str()))
+}
+
+fn matches_title(rule: &AppRule, app_title: Option<&str>) -> bool {
+    let filter = rule.window_title_contains.trim();
+    if filter.is_empty() {
+        return true;
+    }
+    let Some(title) = app_title else {
+        return false;
+    };
+    title.to_lowercase().contains(&filter.to_lowercase())
+}
+
+fn rule_matches_full_path(rule: &AppRule, app_path_norm: &str) -> bool {
+    if app_path_norm.is_empty() {
+        return false;
+    }
+    rule_patterns(rule).any(|raw| {
+        let pat = normalize_path(raw);
+        !pat.is_empty() && pat == app_path_norm
+    })
+}
+
+fn rule_matches_process_name(rule: &AppRule, app_name_norm: &str) -> bool {
+    if app_name_norm.is_empty() {
+        return false;
+    }
+    rule_patterns(rule).any(|raw| {
+        let pat = extract_filename(raw);
+        !pat.is_empty() && pat == app_name_norm
+    })
+}
+
+fn to_switch_target(rule: &AppRule) -> SwitchTarget {
+    SwitchTarget {
+        rule_id: Some(rule.id.clone()),
+        rule_name: rule.name.clone(),
+        is_default: false,
+        bindings: rule.bindings.clone(),
+    }
+}
+
 /// Match foreground process against configured rules.
-/// FullPath rules take precedence over ProcessName rules; both are case-insensitive.
+/// Priority (highest to lowest):
+/// 1. FullPath + window_title_contains
+/// 2. FullPath (no title filter)
+/// 3. ProcessName + window_title_contains
+/// 4. ProcessName (no title filter)
+/// 5. Default profile
 pub fn match_rule(config: &AppConfig, app: &ForegroundApp) -> SwitchTarget {
     let app_path_norm = normalize_path(&app.exe_path);
     let app_name_norm = extract_filename(&app.process_name);
+    let app_title = app.window_title.as_deref();
 
-    for rule in config
-        .rules
-        .iter()
-        .filter(|r| r.enabled && r.match_type == MatchType::FullPath)
-    {
-        if !app_path_norm.is_empty() && normalize_path(&rule.pattern) == app_path_norm {
-            return SwitchTarget {
-                rule_id: Some(rule.id.clone()),
-                rule_name: rule.name.clone(),
-                is_default: false,
-                bindings: rule.bindings.clone(),
-            };
+    // 1. FullPath with title filter
+    for rule in config.rules.iter().filter(|r| {
+        r.enabled
+            && r.match_type == MatchType::FullPath
+            && !r.window_title_contains.trim().is_empty()
+    }) {
+        if rule_matches_full_path(rule, &app_path_norm) && matches_title(rule, app_title) {
+            return to_switch_target(rule);
         }
     }
 
-    for rule in config
-        .rules
-        .iter()
-        .filter(|r| r.enabled && r.match_type == MatchType::ProcessName)
-    {
-        let pat = extract_filename(&rule.pattern);
-        if !pat.is_empty() && pat == app_name_norm {
-            return SwitchTarget {
-                rule_id: Some(rule.id.clone()),
-                rule_name: rule.name.clone(),
-                is_default: false,
-                bindings: rule.bindings.clone(),
-            };
+    // 2. FullPath without title filter
+    for rule in config.rules.iter().filter(|r| {
+        r.enabled
+            && r.match_type == MatchType::FullPath
+            && r.window_title_contains.trim().is_empty()
+    }) {
+        if rule_matches_full_path(rule, &app_path_norm) {
+            return to_switch_target(rule);
+        }
+    }
+
+    // 3. ProcessName with title filter
+    for rule in config.rules.iter().filter(|r| {
+        r.enabled
+            && r.match_type == MatchType::ProcessName
+            && !r.window_title_contains.trim().is_empty()
+    }) {
+        if rule_matches_process_name(rule, &app_name_norm) && matches_title(rule, app_title) {
+            return to_switch_target(rule);
+        }
+    }
+
+    // 4. ProcessName without title filter
+    for rule in config.rules.iter().filter(|r| {
+        r.enabled
+            && r.match_type == MatchType::ProcessName
+            && r.window_title_contains.trim().is_empty()
+    }) {
+        if rule_matches_process_name(rule, &app_name_norm) {
+            return to_switch_target(rule);
         }
     }
 
@@ -277,7 +344,6 @@ impl SwitchLogBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppRule;
 
     fn sample_config() -> AppConfig {
         let mut cfg = AppConfig::default();
@@ -288,6 +354,8 @@ mod tests {
                 name: "App One".into(),
                 match_type: MatchType::ProcessName,
                 pattern: "app1.exe".into(),
+                extra_patterns: vec!["app1-win64.exe".into()],
+                window_title_contains: String::new(),
                 enabled: true,
                 bindings: vec![
                     RuleBinding {
@@ -305,6 +373,8 @@ mod tests {
                 name: "App Two".into(),
                 match_type: MatchType::FullPath,
                 pattern: r"C:\Apps\Two\app2.exe".into(),
+                extra_patterns: vec![],
+                window_title_contains: String::new(),
                 enabled: true,
                 bindings: vec![RuleBinding {
                     device_id: "dev-1".into(),
@@ -312,10 +382,38 @@ mod tests {
                 }],
             },
             AppRule {
+                id: "r-browser-general".into(),
+                name: "Browser".into(),
+                match_type: MatchType::ProcessName,
+                pattern: "chrome.exe".into(),
+                extra_patterns: vec!["msedge.exe".into()],
+                window_title_contains: String::new(),
+                enabled: true,
+                bindings: vec![RuleBinding {
+                    device_id: "dev-1".into(),
+                    action_id: "profile_browser".into(),
+                }],
+            },
+            AppRule {
+                id: "r-browser-figma".into(),
+                name: "Browser Figma".into(),
+                match_type: MatchType::ProcessName,
+                pattern: "chrome.exe".into(),
+                extra_patterns: vec!["msedge.exe".into()],
+                window_title_contains: "Figma".into(),
+                enabled: true,
+                bindings: vec![RuleBinding {
+                    device_id: "dev-1".into(),
+                    action_id: "profile_figma".into(),
+                }],
+            },
+            AppRule {
                 id: "r-disabled".into(),
                 name: "Disabled Rule".into(),
                 match_type: MatchType::ProcessName,
                 pattern: "notepad.exe".into(),
+                extra_patterns: vec![],
+                window_title_contains: String::new(),
                 enabled: false,
                 bindings: vec![RuleBinding {
                     device_id: "dev-1".into(),
@@ -351,6 +449,11 @@ mod tests {
         assert_eq!(res.rule_id.as_deref(), Some("r-app1"));
         assert_eq!(res.bindings.len(), 2);
 
+        // Extra pattern should match the same rule
+        let a1_alt = make_app("app1-win64.exe", r"D:\Apps\app1-win64.exe", 15, false);
+        let res = match_rule(&cfg, &a1_alt);
+        assert_eq!(res.rule_id.as_deref(), Some("r-app1"));
+
         let a2 = make_app("app2.exe", "c:/apps/two/app2.exe", 20, false);
         let res = match_rule(&cfg, &a2);
         assert_eq!(res.rule_id.as_deref(), Some("r-path"));
@@ -359,6 +462,21 @@ mod tests {
         let res = match_rule(&cfg, &np);
         assert!(res.is_default);
         assert_eq!(res.bindings[0].action_id, "profile_1");
+    }
+
+    #[test]
+    fn window_title_filter_takes_priority_over_general_process_rule() {
+        let cfg = sample_config();
+
+        let mut figma = make_app("msedge.exe", r"C:\Program Files\Edge\msedge.exe", 40, false);
+        figma.window_title = Some("Design System - figma - Microsoft Edge".into());
+        let res = match_rule(&cfg, &figma);
+        assert_eq!(res.rule_id.as_deref(), Some("r-browser-figma"));
+
+        let mut docs = make_app("msedge.exe", r"C:\Program Files\Edge\msedge.exe", 50, false);
+        docs.window_title = Some("Documentation - Microsoft Edge".into());
+        let res = match_rule(&cfg, &docs);
+        assert_eq!(res.rule_id.as_deref(), Some("r-browser-general"));
     }
 
     #[test]

@@ -42,6 +42,17 @@ pub fn set_paused(
 }
 
 #[tauri::command]
+pub fn set_locked_rule(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    rule_id: Option<String>,
+) -> Result<RuntimeSnapshot, String> {
+    runtime.set_locked_rule(rule_id)?;
+    let _ = app.emit("runtime-updated", ());
+    Ok(runtime.snapshot())
+}
+
+#[tauri::command]
 pub fn clear_logs(app: AppHandle, runtime: State<'_, Arc<CoreRuntime>>) {
     tracing::info!("Switch log ring buffer cleared by user.");
     runtime.logs.lock().unwrap().clear();
@@ -173,6 +184,12 @@ pub fn delete_rule(
     tracing::info!("Deleting rule '{rule_id}'");
     let mut cfg = runtime.get_config();
     cfg.rules.retain(|r| r.id != rule_id);
+    {
+        let mut locked = runtime.locked_rule_id.lock().unwrap();
+        if locked.as_deref() == Some(rule_id.as_str()) {
+            *locked = None;
+        }
+    }
     runtime.update_config(cfg.clone())?;
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)

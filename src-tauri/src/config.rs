@@ -45,6 +45,14 @@ pub fn default_ignored_processes() -> Vec<String> {
         "dwm.exe".to_string(),
         "TabTip.exe".to_string(),
         "TextInputHost.exe".to_string(),
+        "NVIDIAShare.exe".to_string(),
+        "NVIDIANotification.exe".to_string(),
+        "GameBar.exe".to_string(),
+        "DiscordOverlayHelper.exe".to_string(),
+        "DiscordOverlayHelper64.exe".to_string(),
+        "OverwolfOverlayHelper.exe".to_string(),
+        "OverwolfBrowser.exe".to_string(),
+        "RadeonSoftware.exe".to_string(),
     ]
 }
 
@@ -194,6 +202,12 @@ pub struct AppRule {
     pub name: String,
     pub match_type: MatchType,
     pub pattern: String,
+    /// Additional process names or executable paths bound to the same rule.
+    #[serde(default)]
+    pub extra_patterns: Vec<String>,
+    /// Optional case-insensitive substring match against the foreground window title.
+    #[serde(default)]
+    pub window_title_contains: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub bindings: Vec<RuleBinding>,
@@ -328,6 +342,8 @@ mod tests {
             name: "App A".to_string(),
             match_type: MatchType::ProcessName,
             pattern: "app_a.exe".to_string(),
+            extra_patterns: vec!["app_a_alt.exe".to_string()],
+            window_title_contains: String::new(),
             enabled: true,
             bindings: vec![RuleBinding {
                 device_id: "mouse-1".to_string(),

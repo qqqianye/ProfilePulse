@@ -6,7 +6,7 @@ use crate::platform::{
     SystemInspector, WakeMonitor, WakeSignal,
 };
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -14,12 +14,18 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
-use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::{s, w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, ERROR_INSUFFICIENT_BUFFER, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -30,19 +36,50 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-    EnumWindows, GetClassNameW, GetMessageW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, PostThreadMessageW, RegisterClassW, TranslateMessage,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, MSG, OBJID_WINDOW, WINDOW_EX_STYLE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DEVICECHANGE, WM_INPUT, WM_QUIT,
-    WNDCLASSW, WS_OVERLAPPED,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+    PostThreadMessageW, RegisterClassW, TranslateMessage, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, GWL_EXSTYLE, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_DEVICECHANGE, WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_SESSION_UNLOCK,
 };
 
 const WM_APP_SET_WAKE_ACTIVE: u32 = WM_APP + 101;
+const MAX_WIN32_PATH_CHARS: usize = 32_768;
+const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
 
 static FOREGROUND_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<ForegroundApp>>>> =
     OnceLock::new();
 static WAKE_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<WakeSignal>>>> = OnceLock::new();
 static WAKE_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+
+type NtQuerySystemInformationFn =
+    unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+static NT_QUERY_SYS_INFO: OnceLock<Option<NtQuerySystemInformationFn>> = OnceLock::new();
+
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: usize,
+    image_name: NtUnicodeString,
+}
+
+fn get_nt_query_system_information() -> Option<NtQuerySystemInformationFn> {
+    *NT_QUERY_SYS_INFO.get_or_init(|| unsafe {
+        let hmod = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let proc = GetProcAddress(hmod, s!("NtQuerySystemInformation"))?;
+        Some(std::mem::transmute::<_, NtQuerySystemInformationFn>(proc))
+    })
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -51,30 +88,128 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Convert NT device path (e.g. `\Device\HarddiskVolume3\Games\app.exe`) to Win32 path (`C:\Games\app.exe`).
+fn nt_device_path_to_win32(nt_path: &str) -> String {
+    let nt_lower = nt_path.to_ascii_lowercase();
+    for letter in b'A'..=b'Z' {
+        let drive_wide = [letter as u16, b':' as u16, 0u16];
+        let mut target_buf = [0u16; 512];
+        let copied = unsafe {
+            QueryDosDeviceW(PCWSTR(drive_wide.as_ptr()), Some(&mut target_buf))
+        };
+        if copied == 0 {
+            continue;
+        }
+        let nul = target_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(copied as usize);
+        let device_prefix = OsString::from_wide(&target_buf[..nul])
+            .to_string_lossy()
+            .into_owned();
+        if device_prefix.is_empty() {
+            continue;
+        }
+        let prefix_lower = device_prefix.to_ascii_lowercase();
+        if nt_lower.starts_with(&prefix_lower) {
+            let rest = &nt_path[device_prefix.len()..];
+            if rest.is_empty() || rest.starts_with('\\') {
+                return format!("{}:{}", letter as char, rest);
+            }
+        }
+    }
+    nt_path.to_string()
+}
+
+/// Zero-handle fallback for PPL / anti-cheat protected processes via NtQuerySystemInformation(88).
+fn query_process_image_path_nt_fallback(pid: u32) -> Option<String> {
+    let nt_query = get_nt_query_system_information()?;
+    let mut cap_u16: usize = 512;
+
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap_u16];
+        let max_bytes = (buf.len() * 2).min(u16::MAX as usize) as u16;
+        let mut info = SystemProcessIdInformation {
+            process_id: pid as usize,
+            image_name: NtUnicodeString {
+                length: 0,
+                maximum_length: max_bytes,
+                buffer: buf.as_mut_ptr(),
+            },
+        };
+        let status = unsafe {
+            nt_query(
+                SYSTEM_PROCESS_ID_INFORMATION,
+                &mut info as *mut SystemProcessIdInformation as *mut c_void,
+                std::mem::size_of::<SystemProcessIdInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let needed_u16 = (info.image_name.maximum_length as usize / 2)
+                .saturating_add(16)
+                .max(cap_u16 * 2);
+            if needed_u16 > MAX_WIN32_PATH_CHARS || needed_u16 <= cap_u16 {
+                break;
+            }
+            cap_u16 = needed_u16;
+            continue;
+        }
+        if status >= 0 && info.image_name.length > 0 {
+            let chars = (info.image_name.length as usize / 2).min(buf.len());
+            let nt_path = OsString::from_wide(&buf[..chars])
+                .to_string_lossy()
+                .into_owned();
+            if !nt_path.is_empty() {
+                return Some(nt_device_path_to_win32(&nt_path));
+            }
+        }
+        break;
+    }
+    None
+}
+
 fn query_process_image_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
     unsafe {
         // PROCESS_QUERY_LIMITED_INFORMATION works even when target game runs elevated (Admin).
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if ok && len > 0 {
-            let os = OsString::from_wide(&buf[..len as usize]);
-            Some(os.to_string_lossy().into_owned())
-        } else {
-            None
+        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf_len = 1024usize;
+            let mut resolved = None;
+            loop {
+                let mut buf = vec![0u16; buf_len];
+                let mut len = buf.len() as u32;
+                match QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                ) {
+                    Ok(()) if len > 0 => {
+                        let os = OsString::from_wide(&buf[..len as usize]);
+                        resolved = Some(os.to_string_lossy().into_owned());
+                        break;
+                    }
+                    Err(err)
+                        if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                            && buf_len < MAX_WIN32_PATH_CHARS =>
+                    {
+                        buf_len = (buf_len * 2).min(MAX_WIN32_PATH_CHARS);
+                    }
+                    _ => break,
+                }
+            }
+            let _ = CloseHandle(handle);
+            if resolved.is_some() {
+                return resolved;
+            }
         }
     }
+
+    // Fallback for PPL / kernel anti-cheat protected processes where OpenProcess is denied.
+    query_process_image_path_nt_fallback(pid)
 }
 
 fn get_window_title(hwnd: HWND) -> String {
@@ -94,7 +229,6 @@ fn get_window_title(hwnd: HWND) -> String {
         }
     }
 }
-
 
 fn get_window_class_name(hwnd: HWND) -> String {
     unsafe {
@@ -123,6 +257,13 @@ fn is_transient_shell_class(class_name: &str) -> bool {
             | "NotifyIconOverflowWindow"
             | "TopLevelWindowForOverflowXamlIsland"
     )
+}
+
+fn is_tool_window(hwnd: HWND) -> bool {
+    unsafe {
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0
+    }
 }
 
 struct UwpSearchCtx {
@@ -186,6 +327,38 @@ fn resolve_window_process(hwnd: HWND) -> Option<(u32, String, String, String)> {
     }
 }
 
+fn build_foreground_app(hwnd: HWND) -> Option<ForegroundApp> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let class_name = get_window_class_name(hwnd);
+    let transient = is_transient_shell_class(&class_name) || is_tool_window(hwnd);
+    let (pid, process_name, exe_path, title) = resolve_window_process(hwnd)?;
+    Some(ForegroundApp {
+        pid,
+        process_name,
+        exe_path,
+        window_title: if title.is_empty() { None } else { Some(title) },
+        timestamp_ms: now_epoch_ms(),
+        is_transient: transient,
+    })
+}
+
+fn capture_current_foreground() -> Option<ForegroundApp> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    build_foreground_app(hwnd)
+}
+
+fn emit_foreground_app(app: ForegroundApp) {
+    if let Some(lock) = FOREGROUND_TX.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(app);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -195,27 +368,19 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 {
+    if id_object != OBJID_WINDOW.0 {
         return;
     }
-    let class_name = get_window_class_name(hwnd);
-    let transient = is_transient_shell_class(&class_name);
-    if let Some((pid, process_name, exe_path, title)) = resolve_window_process(hwnd) {
-        let app = ForegroundApp {
-            pid,
-            process_name,
-            exe_path,
-            window_title: if title.is_empty() { None } else { Some(title) },
-            timestamp_ms: now_epoch_ms(),
-            is_transient: transient,
-        };
-        if let Some(lock) = FOREGROUND_TX.get() {
-            if let Ok(guard) = lock.lock() {
-                if let Some(tx) = guard.as_ref() {
-                    let _ = tx.send(app);
-                }
-            }
-        }
+    // Always re-query GetForegroundWindow() so out-of-context callbacks reflect the real active window
+    // during rapid focus transitions (e.g. game splash -> main window).
+    let actual_hwnd = GetForegroundWindow();
+    let target_hwnd = if !actual_hwnd.0.is_null() {
+        actual_hwnd
+    } else {
+        hwnd
+    };
+    if let Some(app) = build_foreground_app(target_hwnd) {
+        emit_foreground_app(app);
     }
 }
 
@@ -275,6 +440,11 @@ impl ForegroundWatcher for WindowsForegroundWatcher {
                 }
                 let _ = ready_tx.send(Ok(tid));
 
+                // Immediately capture and emit the initial foreground window at startup.
+                if let Some(initial_app) = capture_current_foreground() {
+                    emit_foreground_app(initial_app);
+                }
+
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -298,6 +468,10 @@ impl ForegroundWatcher for WindowsForegroundWatcher {
         }
     }
 
+    fn query_current_foreground(&self) -> Option<ForegroundApp> {
+        capture_current_foreground()
+    }
+
     fn stop(&self) {
         let tid = self.thread_id.swap(0, Ordering::SeqCst);
         if tid != 0 {
@@ -318,6 +492,16 @@ unsafe fn set_raw_input_mouse_registration(hwnd: HWND, enable: bool) {
     let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
 }
 
+fn emit_wake_signal(sig: WakeSignal) {
+    if let Some(lock) = WAKE_TX.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(sig);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn wake_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -333,25 +517,27 @@ unsafe extern "system" fn wake_wnd_proc(
         }
         WM_INPUT => {
             if WAKE_ACTIVE_FLAG.load(Ordering::SeqCst) {
-                if let Some(lock) = WAKE_TX.get() {
-                    if let Ok(guard) = lock.lock() {
-                        if let Some(tx) = guard.as_ref() {
-                            let _ = tx.send(WakeSignal::MouseInput);
-                        }
-                    }
-                }
+                emit_wake_signal(WakeSignal::MouseInput);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DEVICECHANGE => {
             if WAKE_ACTIVE_FLAG.load(Ordering::SeqCst) {
-                if let Some(lock) = WAKE_TX.get() {
-                    if let Ok(guard) = lock.lock() {
-                        if let Some(tx) = guard.as_ref() {
-                            let _ = tx.send(WakeSignal::DeviceChange);
-                        }
-                    }
-                }
+                emit_wake_signal(WakeSignal::DeviceChange);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_WTSSESSION_CHANGE => {
+            let event = wparam.0 as u32;
+            if event == WTS_SESSION_UNLOCK || event == WTS_CONSOLE_CONNECT {
+                emit_wake_signal(WakeSignal::SessionResumed);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_POWERBROADCAST => {
+            let event = wparam.0 as u32;
+            if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                emit_wake_signal(WakeSignal::SessionResumed);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -359,8 +545,8 @@ unsafe extern "system" fn wake_wnd_proc(
     }
 }
 
-/// On-demand wireless wake monitor using WM_INPUT (RIDEV_INPUTSINK) + WM_DEVICECHANGE.
-/// Zero hooks registered when idle (no pending_action).
+/// On-demand wireless wake monitor (WM_INPUT + WM_DEVICECHANGE) plus always-on
+/// session unlock (WTSRegisterSessionNotification) and sleep/resume (WM_POWERBROADCAST) listener.
 pub struct WindowsWakeMonitor {
     hwnd_raw: Mutex<Option<isize>>,
     thread_id: AtomicU32,
@@ -425,6 +611,7 @@ impl WakeMonitor for WindowsWakeMonitor {
                     }
                 };
 
+                let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
                 let _ = ready_tx.send(Ok((tid, hwnd.0 as isize)));
 
                 let mut msg = MSG::default();
@@ -434,6 +621,7 @@ impl WakeMonitor for WindowsWakeMonitor {
                 }
 
                 set_raw_input_mouse_registration(hwnd, false);
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 let _ = DestroyWindow(hwnd);
             })
             .map_err(|e| format!("Failed to spawn wake monitor thread: {e}"))?;

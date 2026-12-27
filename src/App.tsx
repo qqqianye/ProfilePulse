@@ -24,6 +24,14 @@ const EMPTY_CONFIG: AppConfig = {
       'dwm.exe',
       'TabTip.exe',
       'TextInputHost.exe',
+      'NVIDIAShare.exe',
+      'NVIDIANotification.exe',
+      'GameBar.exe',
+      'DiscordOverlayHelper.exe',
+      'DiscordOverlayHelper64.exe',
+      'OverwolfOverlayHelper.exe',
+      'OverwolfBrowser.exe',
+      'RadeonSoftware.exe',
     ],
     conflictingProcesses: [
       'lghub_agent.exe',
@@ -49,6 +57,8 @@ const EMPTY_SNAPSHOT: RuntimeSnapshot = {
   activeRuleName: '等待窗口切换',
   activeRuleId: null,
   isDefaultProfile: true,
+  lockedRuleId: null,
+  lockedRuleName: null,
   deviceStates: [],
   logs: [],
   conflictingDrivers: [],
@@ -106,6 +116,20 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSetLockedRule = async (ruleId: string | null) => {
+    try {
+      const next = await api.setLockedRule(ruleId);
+      setSnapshot(next);
+      if (next.lockedRuleName) {
+        showToast(`已锁定配置：${next.lockedRuleName}`);
+      } else {
+        showToast('已解除配置锁定，恢复自动切换');
+      }
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
   const handleClearLogs = async () => {
     await api.clearLogs();
     const snap = await api.getRuntimeSnapshot();
@@ -158,6 +182,7 @@ export const App: React.FC = () => {
             onClearLogs={handleClearLogs}
             onExportLogs={handleExportLogs}
             onQuickTest={handleQuickTest}
+            onSetLockedRule={handleSetLockedRule}
           />
         )}
         {activeTab === 'devices' && (
@@ -170,6 +195,8 @@ export const App: React.FC = () => {
         {activeTab === 'rules' && (
           <RulesView
             config={config}
+            lockedRuleId={snapshot.lockedRuleId}
+            onSetLockedRule={handleSetLockedRule}
             onConfigChange={setConfig}
             onToast={showToast}
           />

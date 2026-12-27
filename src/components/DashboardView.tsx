@@ -5,10 +5,12 @@ import {
   Clock,
   Cpu,
   Download,
+  Lock,
   Monitor,
   Radio,
   ShieldAlert,
   Trash2,
+  Unlock,
 } from 'lucide-react';
 import type { AppConfig, RuntimeSnapshot, SwitchStatus } from '../types';
 
@@ -18,6 +20,7 @@ interface DashboardViewProps {
   onClearLogs: () => void;
   onExportLogs: () => void;
   onQuickTest: (deviceId: string, actionId: string) => void;
+  onSetLockedRule: (ruleId: string | null) => void;
 }
 
 const STATUS_BADGE: Record<SwitchStatus, { label: string; cls: string }> = {
@@ -49,6 +52,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onClearLogs,
   onExportLogs,
   onQuickTest,
+  onSetLockedRule,
 }) => {
   const deviceMap = new Map(config.devices.map((d) => [d.deviceId, d]));
 
@@ -60,6 +64,29 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           查看当前前台窗口、命中规则、设备状态与最近切换记录
         </p>
       </div>
+
+      {snapshot.lockedRuleId && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 p-3.5">
+          <div className="flex items-center gap-2.5 text-xs text-blue-900">
+            <Lock className="h-4 w-4 shrink-0 text-blue-600" />
+            <div>
+              <span className="font-medium">
+                已锁定配置：{snapshot.lockedRuleName ?? snapshot.activeRuleName}
+              </span>
+              <span className="ml-2 text-blue-700">
+                切换前台窗口时将保持此配置不变
+              </span>
+            </div>
+          </div>
+          <button
+            onClick={() => onSetLockedRule(null)}
+            className="flex shrink-0 items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-xs font-medium text-blue-700 ring-1 ring-blue-300 hover:bg-blue-100"
+          >
+            <Unlock className="h-3.5 w-3.5" />
+            解除锁定
+          </button>
+        </div>
+      )}
 
       {snapshot.conflictingDrivers.length > 0 && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5">
@@ -99,17 +126,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span>当前规则</span>
-            <CheckCircle2
-              className={`h-4 w-4 ${snapshot.isDefaultProfile ? 'text-slate-400' : 'text-blue-600'}`}
-            />
+            {snapshot.lockedRuleId ? (
+              <Lock className="h-4 w-4 text-blue-600" />
+            ) : (
+              <CheckCircle2
+                className={`h-4 w-4 ${snapshot.isDefaultProfile ? 'text-slate-400' : 'text-blue-600'}`}
+              />
+            )}
           </div>
           <div className="mt-2 truncate text-base font-semibold text-slate-900">
             {snapshot.activeRuleName}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">
-            {snapshot.isDefaultProfile
-              ? `回退延迟 ${config.settings.fallbackDebounceMs} ms`
-              : '已命中应用规则'}
+          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+            <span>
+              {snapshot.lockedRuleId
+                ? '已手动锁定'
+                : snapshot.isDefaultProfile
+                ? `回退延迟 ${config.settings.fallbackDebounceMs} ms`
+                : '已命中应用规则'}
+            </span>
+            {!snapshot.lockedRuleId && (
+              <button
+                onClick={() =>
+                  onSetLockedRule(snapshot.activeRuleId ?? '__default__')
+                }
+                className="text-blue-600 hover:text-blue-700"
+              >
+                锁定当前
+              </button>
+            )}
           </div>
         </div>
 

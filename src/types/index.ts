@@ -64,6 +64,8 @@ export interface AppRule {
   name: string;
   matchType: MatchType;
   pattern: string;
+  extraPatterns?: string[];
+  windowTitleContains?: string;
   enabled: boolean;
   bindings: RuleBinding[];
 }
@@ -119,6 +121,8 @@ export interface RuntimeSnapshot {
   activeRuleName: string;
   activeRuleId: string | null;
   isDefaultProfile: boolean;
+  lockedRuleId: string | null;
+  lockedRuleName: string | null;
   deviceStates: DeviceRuntimeState[];
   logs: SwitchLogEntry[];
   conflictingDrivers: ConflictingDriverInfo[];

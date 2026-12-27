@@ -1,22 +1,27 @@
 import React, { useState } from 'react';
-import { AppWindow, Plus, Trash2 } from 'lucide-react';
+import { AppWindow, Lock, Plus, Trash2, Unlock } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AppConfig, AppRule, MatchType, RuleBinding } from '../types';
 import { ProcessPickerModal } from './ProcessPickerModal';
 
 interface RulesViewProps {
   config: AppConfig;
+  lockedRuleId: string | null;
+  onSetLockedRule: (ruleId: string | null) => void;
   onConfigChange: (cfg: AppConfig) => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
 
 export const RulesView: React.FC<RulesViewProps> = ({
   config,
+  lockedRuleId,
+  onSetLockedRule,
   onConfigChange,
   onToast,
 }) => {
   const [showPicker, setShowPicker] = useState(false);
   const [editingRule, setEditingRule] = useState<AppRule | null>(null);
+  const [extraPatternsText, setExtraPatternsText] = useState('');
 
   const openNewRule = () => {
     const defaultBinding: RuleBinding[] =
@@ -33,9 +38,21 @@ export const RulesView: React.FC<RulesViewProps> = ({
       name: '',
       matchType: 'processName',
       pattern: '',
+      extraPatterns: [],
+      windowTitleContains: '',
       enabled: true,
       bindings: defaultBinding,
     });
+    setExtraPatternsText('');
+  };
+
+  const openEditRule = (rule: AppRule) => {
+    setEditingRule({
+      ...rule,
+      extraPatterns: rule.extraPatterns ?? [],
+      windowTitleContains: rule.windowTitleContains ?? '',
+    });
+    setExtraPatternsText((rule.extraPatterns ?? []).join('\n'));
   };
 
   const handleSaveRule = async () => {
@@ -58,11 +75,18 @@ export const RulesView: React.FC<RulesViewProps> = ({
       seenDevices.add(b.deviceId);
     }
 
+    const parsedExtras = extraPatternsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
     try {
       const cfg = await api.upsertRule({
         ...editingRule,
         name: editingRule.name.trim(),
         pattern: editingRule.pattern.trim(),
+        extraPatterns: parsedExtras,
+        windowTitleContains: (editingRule.windowTitleContains ?? '').trim(),
         bindings: cleanBindings,
       });
       onConfigChange(cfg);
@@ -107,7 +131,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-slate-900">应用规则</h1>
           <p className="mt-1 text-xs text-slate-500">
-            按前台进程名或完整路径触发切换，单条规则可同时控制多个外设；各设备默认回退配置可在「设备与动作」页单独设置
+            按前台进程名或完整路径触发切换，支持多进程与窗口标题过滤；各设备默认回退配置可在「设备与动作」页单独设置
           </p>
         </div>
         <button
@@ -131,62 +155,105 @@ export const RulesView: React.FC<RulesViewProps> = ({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {config.rules.map((rule) => (
-              <div
-                key={rule.id}
-                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-white p-4 shadow-sm ${
-                  rule.enabled ? 'border-slate-200' : 'border-slate-200/70 opacity-60'
-                }`}
-              >
-                <div className="min-w-0 space-y-1.5">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-slate-900">{rule.name}</span>
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
-                      {rule.matchType === 'processName' ? '进程名' : '完整路径'}
-                    </span>
-                    <span className="select-text truncate font-mono text-xs text-blue-700">
-                      {rule.pattern}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {rule.bindings.map((b, idx) => (
-                      <span
-                        key={idx}
-                        className="rounded-md bg-blue-50 px-2 py-0.5 text-[11px] text-blue-700 ring-1 ring-blue-200"
-                      >
-                        {getDeviceName(b.deviceId)} → <span className="font-mono">{b.actionId}</span>
+            {config.rules.map((rule) => {
+              const isLocked = lockedRuleId === rule.id;
+              const extraCount = rule.extraPatterns?.length ?? 0;
+              const titleFilter = rule.windowTitleContains?.trim() ?? '';
+              return (
+                <div
+                  key={rule.id}
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-white p-4 shadow-sm ${
+                    isLocked
+                      ? 'border-blue-300 ring-1 ring-blue-200'
+                      : rule.enabled
+                      ? 'border-slate-200'
+                      : 'border-slate-200/70 opacity-60'
+                  }`}
+                >
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900">{rule.name}</span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                        {rule.matchType === 'processName' ? '进程名' : '完整路径'}
                       </span>
-                    ))}
+                      <span className="select-text truncate font-mono text-xs text-blue-700">
+                        {rule.pattern}
+                      </span>
+                      {extraCount > 0 && (
+                        <span
+                          className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600"
+                          title={rule.extraPatterns?.join(', ')}
+                        >
+                          +{extraCount} 个附加进程
+                        </span>
+                      )}
+                      {titleFilter && (
+                        <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10px] text-violet-700 ring-1 ring-violet-200">
+                          标题包含: {titleFilter}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {rule.bindings.map((b, idx) => (
+                        <span
+                          key={idx}
+                          className="rounded-md bg-blue-50 px-2 py-0.5 text-[11px] text-blue-700 ring-1 ring-blue-200"
+                        >
+                          {getDeviceName(b.deviceId)} → <span className="font-mono">{b.actionId}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => onSetLockedRule(isLocked ? null : rule.id)}
+                      className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ${
+                        isLocked
+                          ? 'bg-blue-600 text-white ring-blue-600 hover:bg-blue-700'
+                          : 'bg-white text-slate-700 ring-slate-300 hover:bg-slate-50'
+                      }`}
+                      title={isLocked ? '点击解除锁定，恢复自动切换' : '锁定为此规则，切换窗口时保持不变'}
+                    >
+                      {isLocked ? (
+                        <>
+                          <Unlock className="h-3 w-3" />
+                          已锁定
+                        </>
+                      ) : (
+                        <>
+                          <Lock className="h-3 w-3" />
+                          锁定
+                        </>
+                      )}
+                    </button>
+                    <button
+                      onClick={() => handleToggleRule(rule)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ${
+                        rule.enabled
+                          ? 'bg-emerald-50 text-emerald-700 ring-emerald-200 hover:bg-emerald-100'
+                          : 'bg-slate-100 text-slate-600 ring-slate-200 hover:bg-slate-200'
+                      }`}
+                    >
+                      {rule.enabled ? '已启用' : '已停用'}
+                    </button>
+                    <button
+                      onClick={() => openEditRule(rule)}
+                      className="rounded-lg bg-white px-2.5 py-1 text-xs text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      onClick={() => handleDeleteRule(rule.id)}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      title="删除规则"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
                   </div>
                 </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => handleToggleRule(rule)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ${
-                      rule.enabled
-                        ? 'bg-emerald-50 text-emerald-700 ring-emerald-200 hover:bg-emerald-100'
-                        : 'bg-slate-100 text-slate-600 ring-slate-200 hover:bg-slate-200'
-                    }`}
-                  >
-                    {rule.enabled ? '已启用' : '已停用'}
-                  </button>
-                  <button
-                    onClick={() => setEditingRule(rule)}
-                    className="rounded-lg bg-white px-2.5 py-1 text-xs text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50"
-                  >
-                    编辑
-                  </button>
-                  <button
-                    onClick={() => handleDeleteRule(rule.id)}
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                    title="删除规则"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -194,7 +261,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
       {/* Rule Editor Modal */}
       {editingRule && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-xl space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
+          <div className="max-h-[90vh] w-full max-w-xl space-y-4 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
             <div className="text-sm font-semibold text-slate-900">编辑应用规则</div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -242,6 +309,41 @@ export const RulesView: React.FC<RulesViewProps> = ({
                   <AppWindow className="h-3.5 w-3.5" />
                   从运行中选择
                 </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs text-slate-600">
+                  附加进程 / 路径（可选，每行一个）
+                </label>
+                <textarea
+                  rows={2}
+                  value={extraPatternsText}
+                  onChange={(e) => setExtraPatternsText(e.target.value)}
+                  placeholder={
+                    editingRule.matchType === 'processName'
+                      ? '例如启动器与主程序共用规则：\napp-win64.exe'
+                      : '每行输入一个完整路径'
+                  }
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-600">
+                  窗口标题包含（可选）
+                </label>
+                <input
+                  value={editingRule.windowTitleContains ?? ''}
+                  onChange={(e) =>
+                    setEditingRule({ ...editingRule, windowTitleContains: e.target.value })
+                  }
+                  placeholder="留空则匹配该进程的所有窗口"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500"
+                />
+                <p className="mt-1 text-[11px] text-slate-400">
+                  填写后仅当窗口标题包含该关键词时触发，优先级高于普通规则
+                </p>
               </div>
             </div>
 
