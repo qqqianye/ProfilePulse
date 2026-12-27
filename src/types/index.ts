@@ -29,7 +29,6 @@ export interface Settings {
   conflictingProcesses: string[];
   autostart: boolean;
   startMinimized: boolean;
-  conflictWarningEnabled: boolean;
 }
 
 export interface HidMatcher {

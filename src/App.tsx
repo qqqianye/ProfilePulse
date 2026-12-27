@@ -17,7 +17,6 @@ const EMPTY_CONFIG: AppConfig = {
     conflictingProcesses: [],
     autostart: false,
     startMinimized: true,
-    conflictWarningEnabled: true,
   },
   devices: [],
   rules: [],

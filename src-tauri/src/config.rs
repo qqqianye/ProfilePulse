@@ -77,8 +77,6 @@ pub struct Settings {
     pub conflicting_processes: Vec<String>,
     pub autostart: bool,
     pub start_minimized: bool,
-    #[serde(default = "default_true")]
-    pub conflict_warning_enabled: bool,
 }
 
 impl Default for Settings {
@@ -89,7 +87,6 @@ impl Default for Settings {
             conflicting_processes: default_conflicting_processes(),
             autostart: false,
             start_minimized: true,
-            conflict_warning_enabled: true,
         }
     }
 }

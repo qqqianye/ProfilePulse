@@ -200,18 +200,18 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           <button
             onClick={handleExportJson}
             className="flex items-center gap-1 rounded-lg bg-white px-2.5 py-2 text-xs text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50"
-            title="导出配置 JSON"
+            title="导出配置"
           >
             <Download className="h-3.5 w-3.5" />
-            导出 JSON
+            导出
           </button>
           <button
             onClick={() => setJsonModal({ mode: 'import', text: '' })}
             className="flex items-center gap-1 rounded-lg bg-white px-2.5 py-2 text-xs text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50"
-            title="导入配置 JSON"
+            title="导入配置"
           >
             <Upload className="h-3.5 w-3.5" />
-            导入 JSON
+            导入
           </button>
         </div>
       </div>

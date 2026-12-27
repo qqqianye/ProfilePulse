@@ -247,12 +247,9 @@ impl CoreRuntime {
             .and_then(|id| self.resolve_locked_target(&cfg, id))
             .map(|t| t.rule_name);
 
-        let conflicts = if cfg.settings.conflict_warning_enabled {
-            self.system_inspector
-                .detect_conflicting_drivers(&cfg.settings.conflicting_processes)
-        } else {
-            Vec::new()
-        };
+        let conflicts = self
+            .system_inspector
+            .detect_conflicting_drivers(&cfg.settings.conflicting_processes);
 
         RuntimeSnapshot {
             paused: self.is_paused(),

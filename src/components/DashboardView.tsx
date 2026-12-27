@@ -118,10 +118,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           >
             {snapshot.currentApp?.processName ?? '等待窗口切换'}
           </div>
-          <div
-            className="select-text mt-1 truncate text-[11px] text-slate-500"
-            title={snapshot.currentApp?.windowTitle ?? undefined}
-          >
+          <div className="select-text mt-1 break-words text-[11px] leading-snug text-slate-500">
             {snapshot.currentApp?.windowTitle?.trim() ||
               (snapshot.currentApp ? '无窗口标题' : '监听中')}
           </div>
@@ -154,8 +151,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 onClick={() =>
                   onSetLockedRule(snapshot.activeRuleId ?? '__default__')
                 }
-                className="text-blue-600 hover:text-blue-700"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-sm transition-colors hover:bg-blue-700"
               >
+                <Lock className="h-3 w-3" />
                 锁定当前
               </button>
             )}

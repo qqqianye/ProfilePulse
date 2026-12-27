@@ -309,7 +309,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             title="补齐缺失的内置默认忽略进程，不会删除你的自定义项"
           >
             <RotateCcw className="h-3 w-3" />
-            补充默认项
+            恢复默认
           </button>
         </div>
 
@@ -357,22 +357,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               检测以下进程是否在后台运行并在状态总览中提醒，可自由增删其他外设驱动进程名。
             </div>
           </div>
-          <div className="flex items-center gap-2.5">
-            <button
-              onClick={handleMergeDefaultConflicts}
-              className="flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200"
-              title="补齐缺失的内置默认冲突进程，不会删除你的自定义项"
-            >
-              <RotateCcw className="h-3 w-3" />
-              补充默认项
-            </button>
-            <input
-              type="checkbox"
-              checked={draft.conflictWarningEnabled}
-              onChange={(e) => persist({ ...draft, conflictWarningEnabled: e.target.checked })}
-              className="h-4 w-4 accent-blue-600"
-            />
-          </div>
+          <button
+            onClick={handleMergeDefaultConflicts}
+            className="flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200"
+            title="补齐缺失的内置默认冲突进程，不会删除你的自定义项"
+          >
+            <RotateCcw className="h-3 w-3" />
+            恢复默认
+          </button>
         </div>
 
         <div className="flex flex-wrap gap-1.5">
@@ -409,7 +401,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
 
-        {draft.conflictWarningEnabled && conflicts.length > 0 && (
+        {conflicts.length > 0 && (
           <div className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
             <div className="flex items-center gap-1.5 font-medium">
               <AlertTriangle className="h-3.5 w-3.5" />
