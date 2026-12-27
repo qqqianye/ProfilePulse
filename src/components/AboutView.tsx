@@ -51,7 +51,7 @@ export const AboutView: React.FC<AboutViewProps> = ({ logs, devices, onClearLogs
               <div className="flex items-center gap-2">
                 <span className="text-base font-semibold text-slate-900">ProfilePulse</span>
                 <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600 ring-1 ring-slate-200">
-                  v0.1.0
+                  v0.2.0
                 </span>
               </div>
               <p className="mt-1 text-xs text-slate-500">
