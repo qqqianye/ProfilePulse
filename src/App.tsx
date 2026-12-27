@@ -161,9 +161,9 @@ export const App: React.FC = () => {
           <DashboardView
             snapshot={snapshot}
             config={config}
-            onClearLogs={handleClearLogs}
             onQuickTest={handleQuickTest}
             onSetLockedRule={handleSetLockedRule}
+            onNavigate={setActiveTab}
           />
         )}
         {activeTab === 'devices' && (
@@ -191,7 +191,13 @@ export const App: React.FC = () => {
             onToast={showToast}
           />
         )}
-        {activeTab === 'about' && <AboutView onToast={showToast} />}
+        {activeTab === 'about' && (
+          <AboutView
+            logs={snapshot.logs}
+            devices={config.devices}
+            onClearLogs={handleClearLogs}
+          />
+        )}
 
         {toast && (
           <div

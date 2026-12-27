@@ -1,64 +1,44 @@
 import React from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
-  Clock,
   Cpu,
+  Layers,
   Lock,
   Monitor,
-  Radio,
   ShieldAlert,
-  Trash2,
+  Sparkles,
   Unlock,
 } from 'lucide-react';
-import type { AppConfig, RuntimeSnapshot, SwitchStatus } from '../types';
+import type { AppConfig, NavTab, RuntimeSnapshot } from '../types';
 
 interface DashboardViewProps {
   snapshot: RuntimeSnapshot;
   config: AppConfig;
-  onClearLogs: () => void;
   onQuickTest: (deviceId: string, actionId: string) => void;
   onSetLockedRule: (ruleId: string | null) => void;
+  onNavigate: (tab: NavTab) => void;
 }
-
-const STATUS_BADGE: Record<SwitchStatus, { label: string; cls: string }> = {
-  applied: {
-    label: '已切换',
-    cls: 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200',
-  },
-  skippedIdempotent: {
-    label: '未变化',
-    cls: 'bg-slate-100 text-slate-600 ring-1 ring-slate-200',
-  },
-  pendingSleep: {
-    label: '等待唤醒',
-    cls: 'bg-amber-50 text-amber-700 ring-1 ring-amber-200',
-  },
-  wakeRetried: {
-    label: '唤醒补切',
-    cls: 'bg-blue-50 text-blue-700 ring-1 ring-blue-200',
-  },
-  failed: {
-    label: '失败',
-    cls: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
-  },
-};
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   snapshot,
   config,
-  onClearLogs,
   onQuickTest,
   onSetLockedRule,
+  onNavigate,
 }) => {
-  const deviceMap = new Map(config.devices.map((d) => [d.deviceId, d]));
+  const hasDevices = config.devices.length > 0;
+  const hasRules = config.rules.length > 0;
+  const enabledRuleCount = config.rules.filter((r) => r.enabled).length;
+  const showOnboarding = !hasDevices || !hasRules;
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-slate-900">状态总览</h1>
         <p className="mt-1 text-xs text-slate-500">
-          查看当前前台窗口、命中规则、设备状态与最近切换记录
+          查看当前前台窗口、命中规则与外设实时状态
         </p>
       </div>
 
@@ -138,7 +118,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="mt-2 truncate text-base font-semibold text-slate-900">
             {snapshot.activeRuleName}
           </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
             <span>
               {snapshot.lockedRuleId
                 ? '已手动锁定'
@@ -160,37 +140,152 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>休眠唤醒补切</span>
-            <Radio
-              className={`h-4 w-4 ${
-                snapshot.wakeMonitorActive ? 'animate-pulse text-amber-600' : 'text-emerald-600'
-              }`}
-            />
+            <span>外设与规则</span>
+            <Layers className="h-4 w-4 text-blue-600" />
           </div>
           <div className="mt-2 text-base font-semibold text-slate-900">
-            {snapshot.wakeMonitorActive ? '等待设备唤醒' : '空闲'}
+            {config.devices.length} 台外设 · {config.rules.length} 条规则
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">
-            {snapshot.wakeMonitorActive
-              ? '检测到设备未就绪，将在唤醒或重连后自动重试'
-              : '所有设备状态已同步'}
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
+            <span>
+              {!hasDevices
+                ? '请先添加外设并录制动作'
+                : !hasRules
+                ? '已配置外设，待新建应用规则'
+                : `已启用 ${enabledRuleCount} / ${config.rules.length} 条规则`}
+            </span>
+            {snapshot.wakeMonitorActive && (
+              <span className="font-medium text-amber-600">· 等待设备唤醒补切</span>
+            )}
           </div>
         </div>
       </div>
 
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-800">外设状态</h2>
-          <span className="text-xs text-slate-500">共 {config.devices.length} 台设备</span>
-        </div>
-
-        {config.devices.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
-            尚未配置外设，请前往「设备与动作」通过网页驱动抓包添加设备。
+      {showOnboarding && (
+        <section className="space-y-3 rounded-xl border border-blue-200 bg-gradient-to-br from-blue-50/70 to-white p-5 shadow-sm">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-blue-600" />
+            <h2 className="text-sm font-semibold text-slate-900">快速上手</h2>
+            <span className="text-xs text-slate-500">按以下 3 步完成自动切档配置</span>
           </div>
-        ) : (
+
+          <div className="grid grid-cols-3 gap-3">
+            <div
+              className={`flex flex-col justify-between rounded-xl border p-3.5 ${
+                hasDevices
+                  ? 'border-emerald-200 bg-emerald-50/50'
+                  : 'border-blue-200 bg-white shadow-sm'
+              }`}
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-900">1. 添加外设与动作</span>
+                  {hasDevices ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+                      <CheckCircle2 className="h-3 w-3" />
+                      已完成
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-medium text-blue-700">
+                      当前步骤
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  通过网页驱动抓包录制切换指令，或导入已有配置，并可设置未命中规则时的默认挡位。
+                </p>
+              </div>
+              <button
+                onClick={() => onNavigate('devices')}
+                className={`mt-3 inline-flex w-fit items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  hasDevices
+                    ? 'bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50'
+                    : 'bg-blue-600 text-white hover:bg-blue-700'
+                }`}
+              >
+                {hasDevices ? '管理外设' : '前往添加外设'}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div
+              className={`flex flex-col justify-between rounded-xl border p-3.5 ${
+                hasRules
+                  ? 'border-emerald-200 bg-emerald-50/50'
+                  : hasDevices
+                  ? 'border-blue-200 bg-white shadow-sm'
+                  : 'border-slate-200 bg-slate-50/70'
+              }`}
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-900">2. 绑定应用规则</span>
+                  {hasRules ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+                      <CheckCircle2 className="h-3 w-3" />
+                      已完成
+                    </span>
+                  ) : hasDevices ? (
+                    <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-medium text-blue-700">
+                      下一步
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-500">
+                      待前置步骤
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  选择游戏或软件进程并绑定对应外设动作，支持多进程共用规则与窗口标题过滤。
+                </p>
+              </div>
+              <button
+                onClick={() => onNavigate('rules')}
+                disabled={!hasDevices}
+                className={`mt-3 inline-flex w-fit items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                  hasDevices && !hasRules
+                    ? 'bg-blue-600 text-white hover:bg-blue-700'
+                    : 'bg-white text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                前往新建规则
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-900">3. 托盘常驻自动切换</span>
+                  <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                    自动运行
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  关闭主窗口后自动驻留系统托盘，切换前台应用即刻下发挡位；详细切换记录可在「关于」页查看。
+                </p>
+              </div>
+              <button
+                onClick={() => onNavigate('settings')}
+                className="mt-3 inline-flex w-fit items-center gap-1 rounded-lg bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50"
+              >
+                查看系统设置
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {hasDevices && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-800">外设状态</h2>
+            <span className="text-xs text-slate-500">共 {config.devices.length} 台设备</span>
+          </div>
+
           <div className="grid grid-cols-2 gap-3">
             {config.devices.map((dev) => {
               const st = snapshot.deviceStates.find((s) => s.deviceId === dev.deviceId);
@@ -249,86 +344,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               );
             })}
           </div>
-        )}
-      </section>
-
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Clock className="h-4 w-4 text-slate-500" />
-            <h2 className="text-sm font-semibold text-slate-800">切换记录</h2>
-          </div>
-          {snapshot.logs.length > 0 && (
-            <button
-              onClick={onClearLogs}
-              className="flex items-center gap-1 text-xs text-slate-500 hover:text-slate-800"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              清空列表
-            </button>
-          )}
-        </div>
-
-        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-          <div className="max-h-72 overflow-y-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 border-b border-slate-200 bg-slate-50 text-[11px] text-slate-500">
-                <tr>
-                  <th className="px-3.5 py-2.5">时间</th>
-                  <th className="px-3.5 py-2.5">进程</th>
-                  <th className="px-3.5 py-2.5">规则</th>
-                  <th className="px-3.5 py-2.5">设备与动作</th>
-                  <th className="px-3.5 py-2.5">状态</th>
-                  <th className="px-3.5 py-2.5 text-right">耗时</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {snapshot.logs.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
-                      暂无切换记录
-                    </td>
-                  </tr>
-                ) : (
-                  snapshot.logs.map((entry) => {
-                    const badge = STATUS_BADGE[entry.status];
-                    const devName = deviceMap.get(entry.deviceId)?.name ?? entry.deviceId;
-                    return (
-                      <tr key={entry.id} className="hover:bg-slate-50">
-                        <td className="select-text whitespace-nowrap px-3.5 py-2 font-mono text-[11px] text-slate-500">
-                          {entry.timestamp}
-                        </td>
-                        <td className="select-text max-w-[160px] truncate px-3.5 py-2 font-mono text-slate-800">
-                          {entry.processName}
-                        </td>
-                        <td className="px-3.5 py-2 text-slate-700">{entry.ruleName}</td>
-                        <td className="px-3.5 py-2">
-                          <span className="text-slate-700">{devName}</span>
-                          <span className="mx-1 text-slate-400">→</span>
-                          <span className="select-text font-mono text-blue-700">
-                            {entry.actionId}
-                          </span>
-                        </td>
-                        <td className="px-3.5 py-2">
-                          <span
-                            className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-medium ${badge.cls}`}
-                            title={entry.detail ?? undefined}
-                          >
-                            {badge.label}
-                          </span>
-                        </td>
-                        <td className="whitespace-nowrap px-3.5 py-2 text-right font-mono text-emerald-700">
-                          {entry.latencyMs.toFixed(2)} ms
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
+        </section>
+      )}
     </div>
   );
 };

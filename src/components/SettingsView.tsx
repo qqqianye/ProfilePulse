@@ -306,7 +306,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             onClick={handleMergeDefaultIgnored}
             className="flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200"
-            title="补齐缺失的内置默认忽略进程，不会删除你的自定义项"
+            title="恢复缺失的内置默认忽略进程，不会删除你的自定义项"
           >
             <RotateCcw className="h-3 w-3" />
             恢复默认
@@ -360,7 +360,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             onClick={handleMergeDefaultConflicts}
             className="flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200"
-            title="补齐缺失的内置默认冲突进程，不会删除你的自定义项"
+            title="恢复缺失的内置默认冲突进程，不会删除你的自定义项"
           >
             <RotateCcw className="h-3 w-3" />
             恢复默认
