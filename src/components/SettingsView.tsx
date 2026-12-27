@@ -172,6 +172,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const statusMeta = SERVICE_STATUS_LABEL[serviceStatus] ?? SERVICE_STATUS_LABEL.unknown;
+  const sortedIgnoredProcesses = [...draft.ignoredProcesses].sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' })
+  );
+  const sortedConflictingProcesses = [...draft.conflictingProcesses].sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' })
+  );
 
   return (
     <div className="space-y-6">
@@ -308,7 +314,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap gap-1.5">
-          {draft.ignoredProcesses.map((proc) => (
+          {sortedIgnoredProcesses.map((proc) => (
             <span
               key={proc}
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700 ring-1 ring-slate-200"
@@ -370,7 +376,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap gap-1.5">
-          {draft.conflictingProcesses.map((proc) => (
+          {sortedConflictingProcesses.map((proc) => (
             <span
               key={proc}
               className="inline-flex items-center gap-1.5 rounded-lg bg-amber-50 px-2.5 py-1 font-mono text-xs text-amber-800 ring-1 ring-amber-200"
@@ -425,9 +431,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="text-sm font-medium text-slate-900">数据与运行日志目录</div>
             <div className="select-text truncate font-mono text-[11px] text-slate-700">
               {configDir || '%APPDATA%\\ProfilePulse'}
-            </div>
-            <div className="text-[11px] text-slate-400">
-              包含配置文件 config.json 与运行日志 logs\profilepulse.log（单文件上限 1 MB）
             </div>
           </div>
 

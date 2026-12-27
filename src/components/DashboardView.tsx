@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
-  Download,
   Lock,
   Monitor,
   Radio,
@@ -18,7 +17,6 @@ interface DashboardViewProps {
   snapshot: RuntimeSnapshot;
   config: AppConfig;
   onClearLogs: () => void;
-  onExportLogs: () => void;
   onQuickTest: (deviceId: string, actionId: string) => void;
   onSetLockedRule: (ruleId: string | null) => void;
 }
@@ -50,7 +48,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   snapshot,
   config,
   onClearLogs,
-  onExportLogs,
   onQuickTest,
   onSetLockedRule,
 }) => {
@@ -110,20 +107,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       )}
 
       <div className="grid grid-cols-3 gap-4">
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span>当前前台进程</span>
             <Monitor className="h-4 w-4 text-slate-400" />
           </div>
-          <div className="select-text mt-2 truncate font-mono text-base font-semibold text-slate-900">
+          <div
+            className="select-text mt-2 truncate font-mono text-base font-semibold text-slate-900"
+            title={snapshot.currentApp?.processName ?? undefined}
+          >
             {snapshot.currentApp?.processName ?? '等待窗口切换'}
           </div>
-          <div className="select-text mt-1 truncate text-[11px] text-slate-500">
-            {snapshot.currentApp?.windowTitle || snapshot.currentApp?.exePath || '监听中'}
+          <div
+            className="select-text mt-1 truncate text-[11px] text-slate-500"
+            title={snapshot.currentApp?.windowTitle ?? undefined}
+          >
+            {snapshot.currentApp?.windowTitle?.trim() ||
+              (snapshot.currentApp ? '无窗口标题' : '监听中')}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span>当前规则</span>
             {snapshot.lockedRuleId ? (
@@ -256,24 +260,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <Clock className="h-4 w-4 text-slate-500" />
             <h2 className="text-sm font-semibold text-slate-800">切换记录</h2>
           </div>
-          <div className="flex items-center gap-3">
+          {snapshot.logs.length > 0 && (
             <button
-              onClick={onExportLogs}
-              className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700"
+              onClick={onClearLogs}
+              className="flex items-center gap-1 text-xs text-slate-500 hover:text-slate-800"
             >
-              <Download className="h-3.5 w-3.5" />
-              导出运行日志
+              <Trash2 className="h-3.5 w-3.5" />
+              清空列表
             </button>
-            {snapshot.logs.length > 0 && (
-              <button
-                onClick={onClearLogs}
-                className="flex items-center gap-1 text-xs text-slate-500 hover:text-slate-800"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                清空列表
-              </button>
-            )}
-          </div>
+          )}
         </div>
 
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">

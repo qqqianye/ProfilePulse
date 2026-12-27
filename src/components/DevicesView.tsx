@@ -287,14 +287,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-medium text-slate-600">
-                      接口匹配器（可配置无线接收器与有线连接共用动作，失焦或回车保存）
+                      接收器名称（可配置无线接收器与有线连接共用动作，失焦或回车保存）
                     </span>
                     <button
                       onClick={() => handleAddMatcher(dev)}
                       className="flex items-center gap-1 text-[11px] text-blue-600 hover:text-blue-700"
                     >
                       <Plus className="h-3 w-3" />
-                      添加匹配器
+                      添加接收器
                     </button>
                   </div>
                   <div className="space-y-1.5">

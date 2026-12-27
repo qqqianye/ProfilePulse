@@ -163,7 +163,6 @@ export const App: React.FC = () => {
             snapshot={snapshot}
             config={config}
             onClearLogs={handleClearLogs}
-            onExportLogs={handleExportLogs}
             onQuickTest={handleQuickTest}
             onSetLockedRule={handleSetLockedRule}
           />
