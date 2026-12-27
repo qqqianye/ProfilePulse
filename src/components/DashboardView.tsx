@@ -86,83 +86,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      <div className="grid grid-cols-3 gap-4">
-        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>当前前台进程</span>
-            <Monitor className="h-4 w-4 text-slate-400" />
-          </div>
-          <div
-            className="select-text mt-2 truncate font-mono text-base font-semibold text-slate-900"
-            title={snapshot.currentApp?.processName ?? undefined}
-          >
-            {snapshot.currentApp?.processName ?? '等待窗口切换'}
-          </div>
-          <div className="select-text mt-1 break-words text-[11px] leading-snug text-slate-500">
-            {snapshot.currentApp?.windowTitle?.trim() ||
-              (snapshot.currentApp ? '无窗口标题' : '监听中')}
-          </div>
-        </div>
-
-        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>当前规则</span>
-            {snapshot.lockedRuleId ? (
-              <Lock className="h-4 w-4 text-blue-600" />
-            ) : (
-              <CheckCircle2
-                className={`h-4 w-4 ${snapshot.isDefaultProfile ? 'text-slate-400' : 'text-blue-600'}`}
-              />
-            )}
-          </div>
-          <div className="mt-2 truncate text-base font-semibold text-slate-900">
-            {snapshot.activeRuleName}
-          </div>
-          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
-            <span>
-              {snapshot.lockedRuleId
-                ? '已手动锁定'
-                : snapshot.isDefaultProfile
-                ? `回退延迟 ${config.settings.fallbackDebounceMs} ms`
-                : '已命中应用规则'}
-            </span>
-            {!snapshot.lockedRuleId && (
-              <button
-                onClick={() =>
-                  onSetLockedRule(snapshot.activeRuleId ?? '__default__')
-                }
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-sm transition-colors hover:bg-blue-700"
-              >
-                <Lock className="h-3 w-3" />
-                锁定当前
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>外设与规则</span>
-            <Layers className="h-4 w-4 text-blue-600" />
-          </div>
-          <div className="mt-2 text-base font-semibold text-slate-900">
-            {config.devices.length} 台外设 · {config.rules.length} 条规则
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
-            <span>
-              {!hasDevices
-                ? '请先添加外设并录制动作'
-                : !hasRules
-                ? '已配置外设，待新建应用规则'
-                : `已启用 ${enabledRuleCount} / ${config.rules.length} 条规则`}
-            </span>
-            {snapshot.wakeMonitorActive && (
-              <span className="font-medium text-amber-600">· 等待设备唤醒补切</span>
-            )}
-          </div>
-        </div>
-      </div>
-
       {showOnboarding && (
         <section className="space-y-3 rounded-xl border border-blue-200 bg-gradient-to-br from-blue-50/70 to-white p-5 shadow-sm">
           <div className="flex items-center gap-2">
@@ -278,6 +201,83 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </section>
       )}
+
+      <div className="grid grid-cols-3 gap-4">
+        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>当前前台进程</span>
+            <Monitor className="h-4 w-4 text-slate-400" />
+          </div>
+          <div
+            className="select-text mt-2 truncate font-mono text-base font-semibold text-slate-900"
+            title={snapshot.currentApp?.processName ?? undefined}
+          >
+            {snapshot.currentApp?.processName ?? '等待窗口切换'}
+          </div>
+          <div className="select-text mt-1 break-words text-[11px] leading-snug text-slate-500">
+            {snapshot.currentApp?.windowTitle?.trim() ||
+              (snapshot.currentApp ? '无窗口标题' : '监听中')}
+          </div>
+        </div>
+
+        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>当前规则</span>
+            {snapshot.lockedRuleId ? (
+              <Lock className="h-4 w-4 text-blue-600" />
+            ) : (
+              <CheckCircle2
+                className={`h-4 w-4 ${snapshot.isDefaultProfile ? 'text-slate-400' : 'text-blue-600'}`}
+              />
+            )}
+          </div>
+          <div className="mt-2 truncate text-base font-semibold text-slate-900">
+            {snapshot.activeRuleName}
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+            <span>
+              {snapshot.lockedRuleId
+                ? '已手动锁定'
+                : snapshot.isDefaultProfile
+                ? `回退延迟 ${config.settings.fallbackDebounceMs} ms`
+                : '已命中应用规则'}
+            </span>
+            {!snapshot.lockedRuleId && (
+              <button
+                onClick={() =>
+                  onSetLockedRule(snapshot.activeRuleId ?? '__default__')
+                }
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-sm transition-colors hover:bg-blue-700"
+              >
+                <Lock className="h-3 w-3" />
+                锁定当前
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>外设与规则</span>
+            <Layers className="h-4 w-4 text-blue-600" />
+          </div>
+          <div className="mt-2 text-base font-semibold text-slate-900">
+            {config.devices.length} 台外设 · {config.rules.length} 条规则
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
+            <span>
+              {!hasDevices
+                ? '请先添加外设并录制动作'
+                : !hasRules
+                ? '已配置外设，待新建应用规则'
+                : `已启用 ${enabledRuleCount} / ${config.rules.length} 条规则`}
+            </span>
+            {snapshot.wakeMonitorActive && (
+              <span className="font-medium text-amber-600">· 等待设备唤醒补切</span>
+            )}
+          </div>
+        </div>
+      </div>
 
       {hasDevices && (
         <section className="space-y-3">
