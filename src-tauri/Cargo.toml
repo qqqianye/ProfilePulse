@@ -1,10 +1,11 @@
 [package]
 name = "profilepulse"
-version = "0.2.0"
+version = "0.2.1"
 description = "Universal peripheral profile switcher for Windows"
 authors = ["ProfilePulse Contributors"]
 license = "MIT"
 edition = "2021"
+rust-version = "1.80"
 
 [lib]
 name = "profilepulse_lib"
@@ -42,6 +43,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input",
     "Win32_UI_Shell",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
     "Win32_System_Diagnostics_ToolHelp",

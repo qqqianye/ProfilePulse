@@ -366,6 +366,15 @@ impl SnifferSession {
         &self.phase
     }
 
+    /// True when the sniffer is actively counting down a baseline or capture window
+    /// and needs periodic timer ticks.
+    pub fn needs_timer_tick(&self) -> bool {
+        matches!(
+            self.phase,
+            SnifferPhase::SamplingBaseline | SnifferPhase::CapturingWindow
+        )
+    }
+
     /// Advance time-based phase transitions (baseline 1500ms end, capture window 300ms end).
     pub fn tick(&mut self, now_ms: u64) -> Option<RecordedSequence> {
         match self.phase {
@@ -462,7 +471,7 @@ impl SnifferSession {
                     .last()
                     .map(|(t, _)| *t)
                     .unwrap_or(self.first_action_packet_ms);
-                let rel_delay = ts.saturating_sub(prev_ts);
+                let rel_delay = ts.saturating_sub(prev_ts).min(CAPTURE_WINDOW_MS);
                 self.captured_raw.push((
                     ts,
                     HidPacket {
@@ -587,7 +596,7 @@ pub fn compare_recordings(first: &RecordedSequence, second: &RecordedSequence) -
 fn diff_hex_byte_offsets(hex_a: &str, hex_b: &str) -> Vec<usize> {
     let a = hex_a.as_bytes();
     let b = hex_b.as_bytes();
-    let max_bytes = (a.len().max(b.len()) + 1) / 2;
+    let max_bytes = a.len().max(b.len()).div_ceil(2);
     let mut offsets = Vec::new();
     for i in 0..max_bytes {
         let sa = a.get(i * 2..((i * 2 + 2).min(a.len())));

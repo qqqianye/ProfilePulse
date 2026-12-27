@@ -29,6 +29,21 @@ pub struct AppConfig {
     pub default_bindings: Vec<RuleBinding>,
 }
 
+impl AppConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version > CONFIG_SCHEMA_VERSION {
+            return Err(format!(
+                "不支持的配置版本 schemaVersion={}（当前最高支持 {}）",
+                self.schema_version, CONFIG_SCHEMA_VERSION
+            ));
+        }
+        for dev in &self.devices {
+            dev.validate()?;
+        }
+        Ok(())
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -112,6 +127,36 @@ pub struct DeviceConfig {
     pub actions: BTreeMap<String, Vec<HidPacket>>,
 }
 
+impl DeviceConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.device_id.trim().is_empty() {
+            return Err("设备 ID 不能为空".to_string());
+        }
+        if self.matchers.is_empty() {
+            return Err(format!("设备「{}」至少需要配置 1 个 HID 匹配器", self.name));
+        }
+        for (idx, matcher) in self.matchers.iter().enumerate() {
+            matcher.validate().map_err(|e| {
+                format!("设备「{}」第 {} 个匹配器无效：{}", self.name, idx + 1, e)
+            })?;
+        }
+        for (action_id, packets) in &self.actions {
+            for (p_idx, pkt) in packets.iter().enumerate() {
+                pkt.validate().map_err(|e| {
+                    format!(
+                        "设备「{}」动作「{}」第 {} 条报文无效：{}",
+                        self.name,
+                        action_id,
+                        p_idx + 1,
+                        e
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct HidMatcher {
@@ -137,6 +182,18 @@ impl HidMatcher {
 
     pub fn usage_u16(&self) -> Result<u16, ConfigError> {
         parse_hex_u16(&self.usage)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.vid_u16()
+            .map_err(|e| format!("VID 十六进制值无效 ({}): {e}", self.vid))?;
+        self.pid_u16()
+            .map_err(|e| format!("PID 十六进制值无效 ({}): {e}", self.pid))?;
+        self.usage_page_u16()
+            .map_err(|e| format!("UsagePage 十六进制值无效 ({}): {e}", self.usage_page))?;
+        self.usage_u16()
+            .map_err(|e| format!("Usage 十六进制值无效 ({}): {e}", self.usage))?;
+        Ok(())
     }
 }
 
@@ -165,6 +222,14 @@ impl HidPacket {
 
     pub fn payload_bytes(&self) -> Result<Vec<u8>, ConfigError> {
         parse_hex_bytes(&self.hex)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.report_id_u8()
+            .map_err(|e| format!("Report ID 十六进制值无效 ({}): {e}", self.report_id))?;
+        self.payload_bytes()
+            .map_err(|e| format!("报文 Hex 数据无效: {e}"))?;
+        Ok(())
     }
 
     /// Build the wire buffer expected by hidapi (`[report_id, payload...]`).
@@ -382,6 +447,23 @@ mod tests {
         assert!(parse_hex_bytes("abc").is_err());
         assert!(parse_hex_bytes("zz").is_err());
         assert!(parse_hex_u16("0xgggg").is_err());
+    }
+
+    #[test]
+    fn device_validate_rejects_empty_matchers_and_bad_hex() {
+        let mut dev = sample_device();
+        assert!(dev.validate().is_ok());
+
+        dev.matchers.clear();
+        assert!(dev.validate().is_err());
+
+        let mut dev2 = sample_device();
+        dev2.matchers[0].vid = "0xzzzz".to_string();
+        assert!(dev2.validate().is_err());
+
+        let mut dev3 = sample_device();
+        dev3.actions.get_mut("profile_1").unwrap()[0].hex = "0f0".to_string();
+        assert!(dev3.validate().is_err());
     }
 
     #[test]

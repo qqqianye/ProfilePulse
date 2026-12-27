@@ -12,7 +12,7 @@ use crate::hid::HidApiExecutor;
 use crate::platform::create_default_platform;
 use crate::runtime::CoreRuntime;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -21,6 +21,21 @@ use tauri_plugin_autostart::MacosLauncher;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
+
+pub struct TrayPauseMenuState(pub Mutex<MenuItem<tauri::Wry>>);
+
+pub fn sync_tray_pause_menu_text(app: &AppHandle, paused: bool) {
+    let Some(state) = app.try_state::<TrayPauseMenuState>() else {
+        return;
+    };
+    if let Ok(item) = state.0.lock() {
+        let _ = item.set_text(if paused {
+            "恢复自动切换"
+        } else {
+            "暂停自动切换"
+        });
+    }
+}
 
 pub fn request_app_exit(app: &AppHandle, runtime: &CoreRuntime) {
     ALLOW_EXIT.store(true, Ordering::SeqCst);
@@ -100,14 +115,14 @@ pub fn open_or_focus_main_window(app: &AppHandle) {
         Ok(win) => {
             let win_for_events = win.clone();
             win.on_window_event(move |event| {
-                if let WindowEvent::Resized(_) = event {
-                    if win_for_events.is_minimized().unwrap_or(false) {
-                        tracing::info!("Main window minimized; destroying window to tray.");
-                        let w = win_for_events.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = w.destroy();
-                        });
-                    }
+                if matches!(event, WindowEvent::Resized(_))
+                    && win_for_events.is_minimized().unwrap_or(false)
+                {
+                    tracing::info!("Main window minimized; destroying window to tray.");
+                    let w = win_for_events.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = w.destroy();
+                    });
                 }
             });
             let _ = win.show();
@@ -116,7 +131,7 @@ pub fn open_or_focus_main_window(app: &AppHandle) {
         }
         Err(e) => {
             let err_msg = format!(
-                "无法创建主窗口：{e}\n\n请确认程序同目录存在 WebView2Loader.dll，且系统已安装 Microsoft Edge WebView2 Runtime。"
+                "无法创建主窗口：{e}\n\n请确认系统已安装 Microsoft Edge WebView2 Runtime。"
             );
             tracing::error!("Failed to build main window: {e}");
             show_dialog("ProfilePulse 启动失败", &err_msg, true);
@@ -137,6 +152,7 @@ pub fn run() {
             tracing::info!("Starting in Windows Service mode...");
             if let Err(e) = platform::windows_service::run_windows_service_dispatcher() {
                 tracing::error!("Windows service dispatcher failed: {e}");
+                std::process::exit(1);
             }
             return;
         }
@@ -150,6 +166,7 @@ pub fn run() {
                 Err(e) => {
                     tracing::error!("Install service failed: {e}");
                     show_dialog("ProfilePulse 服务注册失败", &e, true);
+                    std::process::exit(1);
                 }
             }
             return;
@@ -160,6 +177,7 @@ pub fn run() {
                 Err(e) => {
                     tracing::error!("Uninstall service failed: {e}");
                     show_dialog("ProfilePulse 服务卸载失败", &e, true);
+                    std::process::exit(1);
                 }
             }
             return;
@@ -183,12 +201,23 @@ pub fn run() {
         sys_inspector,
     ));
 
-    let started_silent = args.iter().any(|a| a == "--minimized" || a == "--autostart");
+    let has_minimized_arg = args.iter().any(|a| a == "--minimized");
+    let has_autostart_arg = args.iter().any(|a| a == "--autostart");
+    let start_minimized_setting = core_runtime.get_config().settings.start_minimized;
+    let started_silent = has_minimized_arg || (has_autostart_arg && start_minimized_setting);
+
     let runtime_for_setup = Arc::clone(&core_runtime);
     let runtime_for_tray = Arc::clone(&core_runtime);
 
     let app_result = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if argv.iter().any(|a| a == "--autostart" || a == "--minimized") {
+                tracing::info!(
+                    "Second silent instance detected (argv={:?}); ignoring without stealing focus.",
+                    argv
+                );
+                return;
+            }
             tracing::info!("Second instance detected; focusing main window.");
             open_or_focus_main_window(app);
         }))
@@ -205,7 +234,6 @@ pub fn run() {
             commands::set_locked_rule,
             commands::quit_app,
             commands::clear_logs,
-            commands::get_log_file_path,
             commands::export_logs_to_path,
             commands::get_windows_service_status,
             commands::install_windows_service,
@@ -220,8 +248,6 @@ pub fn run() {
             commands::export_config_json,
             commands::import_config_json,
             commands::list_running_apps,
-            commands::list_connected_hid_devices,
-            commands::detect_conflicting_drivers,
             commands::get_config_dir_path,
             commands::open_config_directory,
             commands::test_device_action,
@@ -233,7 +259,6 @@ pub fn run() {
             commands::sniffer_reset,
             commands::sniffer_get_status,
             commands::sniffer_select_recent_packet,
-            commands::sniffer_inject_test_packet,
         ])
         .setup(move |app| {
             let open_item = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
@@ -243,7 +268,7 @@ pub fn run() {
 
             let menu = Menu::with_items(app, &[&open_item, &toggle_item, &quit_item])?;
 
-            let toggle_handle = toggle_item.clone();
+            app.manage(TrayPauseMenuState(Mutex::new(toggle_item)));
             let rt_menu = Arc::clone(&runtime_for_tray);
 
             let mut tray_builder = TrayIconBuilder::new()
@@ -255,11 +280,7 @@ pub fn run() {
                     "toggle_pause" => {
                         let next_paused = !rt_menu.is_paused();
                         rt_menu.set_paused(next_paused);
-                        let _ = toggle_handle.set_text(if next_paused {
-                            "恢复自动切换"
-                        } else {
-                            "暂停自动切换"
-                        });
+                        sync_tray_pause_menu_text(app, next_paused);
                         let _ = app.emit("runtime-updated", ());
                     }
                     "quit" => {
@@ -308,11 +329,12 @@ pub fn run() {
     };
 
     app.run(|_app_handle, event| {
-        if let RunEvent::ExitRequested { api, .. } = event {
-            if !ALLOW_EXIT.load(Ordering::SeqCst) {
-                tracing::info!("Main window closed; keeping tray process resident.");
-                api.prevent_exit();
-            }
+        let RunEvent::ExitRequested { api, .. } = event else {
+            return;
+        };
+        if !ALLOW_EXIT.load(Ordering::SeqCst) {
+            tracing::info!("Main window closed; keeping tray process resident.");
+            api.prevent_exit();
         }
     });
 }

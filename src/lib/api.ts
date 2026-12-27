@@ -3,8 +3,6 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AppConfig,
   AppRule,
-  ConflictingDriverInfo,
-  ConnectedHidDevice,
   DefaultProcessListKind,
   DeviceConfig,
   HidPacket,
@@ -25,7 +23,6 @@ export const api = {
     invoke<RuntimeSnapshot>('set_locked_rule', { ruleId }),
   quitApp: () => invoke<void>('quit_app'),
   clearLogs: () => invoke<void>('clear_logs'),
-  getLogFilePath: () => invoke<string>('get_log_file_path'),
   exportLogsToPath: (destPath: string) =>
     invoke<string>('export_logs_to_path', { destPath }),
 
@@ -49,8 +46,6 @@ export const api = {
   importConfigJson: (rawJson: string) => invoke<AppConfig>('import_config_json', { rawJson }),
 
   listRunningApps: () => invoke<RunningAppInfo[]>('list_running_apps'),
-  listConnectedHidDevices: () => invoke<ConnectedHidDevice[]>('list_connected_hid_devices'),
-  detectConflictingDrivers: () => invoke<ConflictingDriverInfo[]>('detect_conflicting_drivers'),
   getConfigDirPath: () => invoke<string>('get_config_dir_path'),
   openConfigDirectory: () => invoke<void>('open_config_directory'),
 

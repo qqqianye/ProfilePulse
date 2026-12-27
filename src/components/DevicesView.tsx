@@ -172,10 +172,22 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     }
   };
 
-  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>, deviceId: string) => {
+  const handleCopyExportJson = async () => {
+    if (!jsonModal) return;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('当前环境不支持剪贴板 API');
+      }
+      await navigator.clipboard.writeText(jsonModal.text);
+      onToast('已复制到剪贴板');
+    } catch (e) {
+      onToast(`复制失败：${String(e)}`, true);
+    }
+  };
+
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       e.currentTarget.blur();
-      commitDevice(deviceId);
     }
   };
 
@@ -311,7 +323,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             })
                           }
                           onBlur={() => commitDevice(dev.deviceId)}
-                          onKeyDown={(e) => handleInputKeyDown(e, dev.deviceId)}
+                          onKeyDown={handleInputKeyDown}
                           placeholder="连接方式"
                           className="col-span-3 rounded border border-slate-200 bg-white px-2 py-1 text-slate-800 outline-none focus:border-blue-500"
                         />
@@ -321,7 +333,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             handleDraftMatcherChange(dev.deviceId, idx, { vid: e.target.value })
                           }
                           onBlur={() => commitDevice(dev.deviceId)}
-                          onKeyDown={(e) => handleInputKeyDown(e, dev.deviceId)}
+                          onKeyDown={handleInputKeyDown}
                           placeholder="VID"
                           className="col-span-2 rounded border border-slate-200 bg-white px-2 py-1 text-blue-700 outline-none focus:border-blue-500"
                         />
@@ -331,7 +343,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             handleDraftMatcherChange(dev.deviceId, idx, { pid: e.target.value })
                           }
                           onBlur={() => commitDevice(dev.deviceId)}
-                          onKeyDown={(e) => handleInputKeyDown(e, dev.deviceId)}
+                          onKeyDown={handleInputKeyDown}
                           placeholder="PID"
                           className="col-span-2 rounded border border-slate-200 bg-white px-2 py-1 text-blue-700 outline-none focus:border-blue-500"
                         />
@@ -343,7 +355,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             })
                           }
                           onBlur={() => commitDevice(dev.deviceId)}
-                          onKeyDown={(e) => handleInputKeyDown(e, dev.deviceId)}
+                          onKeyDown={handleInputKeyDown}
                           placeholder="UsagePage"
                           className="col-span-2 rounded border border-slate-200 bg-white px-2 py-1 text-slate-700 outline-none focus:border-blue-500"
                         />
@@ -353,7 +365,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                             handleDraftMatcherChange(dev.deviceId, idx, { usage: e.target.value })
                           }
                           onBlur={() => commitDevice(dev.deviceId)}
-                          onKeyDown={(e) => handleInputKeyDown(e, dev.deviceId)}
+                          onKeyDown={handleInputKeyDown}
                           placeholder="Usage"
                           className="col-span-2 rounded border border-slate-200 bg-white px-2 py-1 text-slate-700 outline-none focus:border-blue-500"
                         />
@@ -443,7 +455,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                       })
                                     }
                                     onBlur={() => commitDevice(dev.deviceId)}
-                                    onKeyDown={(e) => handleInputKeyDown(e, dev.deviceId)}
+                                    onKeyDown={handleInputKeyDown}
                                     className="col-span-2 rounded border border-slate-200 bg-white px-2 py-1 text-slate-800"
                                     placeholder="0x00"
                                   />
@@ -455,7 +467,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                       })
                                     }
                                     onBlur={() => commitDevice(dev.deviceId)}
-                                    onKeyDown={(e) => handleInputKeyDown(e, dev.deviceId)}
+                                    onKeyDown={handleInputKeyDown}
                                     className="col-span-6 rounded border border-slate-200 bg-white px-2 py-1 text-emerald-700"
                                   />
                                   <input
@@ -468,7 +480,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                       })
                                     }
                                     onBlur={() => commitDevice(dev.deviceId)}
-                                    onKeyDown={(e) => handleInputKeyDown(e, dev.deviceId)}
+                                    onKeyDown={handleInputKeyDown}
                                     className="col-span-2 rounded border border-slate-200 bg-white px-2 py-1 text-slate-600"
                                     title="delayMs"
                                   />
@@ -519,10 +531,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               </button>
               {jsonModal.mode === 'export' ? (
                 <button
-                  onClick={() => {
-                    navigator.clipboard?.writeText(jsonModal.text);
-                    onToast('已复制到剪贴板');
-                  }}
+                  onClick={handleCopyExportJson}
                   className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
                 >
                   复制到剪贴板

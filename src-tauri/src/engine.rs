@@ -65,6 +65,9 @@ impl DebounceStateMachine {
 
     pub fn is_ignored(config: &AppConfig, process_name: &str) -> bool {
         let lower = process_name.trim().to_ascii_lowercase();
+        if lower == "profilepulse.exe" {
+            return true;
+        }
         config
             .settings
             .ignored_processes
@@ -501,6 +504,14 @@ mod tests {
 
         // Even 10 seconds later while still holding Alt+Tab, no fallback fires
         assert!(sm.poll_due_fallback(10_500).is_none());
+    }
+
+    #[test]
+    fn self_process_is_always_ignored() {
+        let mut cfg = AppConfig::default();
+        cfg.settings.ignored_processes.clear();
+        assert!(DebounceStateMachine::is_ignored(&cfg, "ProfilePulse.exe"));
+        assert!(DebounceStateMachine::is_ignored(&cfg, "profilepulse.exe"));
     }
 
     #[test]

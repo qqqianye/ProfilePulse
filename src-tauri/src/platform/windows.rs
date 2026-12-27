@@ -286,7 +286,7 @@ fn resolve_window_process(hwnd: HWND) -> Option<(u32, String, String, String)> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
+        if pid == 0 || pid == std::process::id() {
             return None;
         }
 
@@ -309,16 +309,17 @@ fn resolve_window_process(hwnd: HWND) -> Option<(u32, String, String, String)> {
                 Some(enum_uwp_child_proc),
                 LPARAM(&mut ctx as *mut UwpSearchCtx as isize),
             );
-            if ctx.child_pid != 0 {
-                if let Some(real_path) = query_process_image_path(ctx.child_pid) {
-                    pid = ctx.child_pid;
-                    exe_path = real_path;
-                    process_name = Path::new(&exe_path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                }
+            if let Some(real_path) = (ctx.child_pid != 0)
+                .then(|| query_process_image_path(ctx.child_pid))
+                .flatten()
+            {
+                pid = ctx.child_pid;
+                exe_path = real_path;
+                process_name = Path::new(&exe_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
             }
         }
 
@@ -350,12 +351,14 @@ fn capture_current_foreground() -> Option<ForegroundApp> {
 }
 
 fn emit_foreground_app(app: ForegroundApp) {
-    if let Some(lock) = FOREGROUND_TX.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(app);
-            }
-        }
+    let Some(lock) = FOREGROUND_TX.get() else {
+        return;
+    };
+    let Ok(guard) = lock.lock() else {
+        return;
+    };
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.send(app);
     }
 }
 
@@ -493,12 +496,14 @@ unsafe fn set_raw_input_mouse_registration(hwnd: HWND, enable: bool) {
 }
 
 fn emit_wake_signal(sig: WakeSignal) {
-    if let Some(lock) = WAKE_TX.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(sig);
-            }
-        }
+    let Some(lock) = WAKE_TX.get() else {
+        return;
+    };
+    let Ok(guard) = lock.lock() else {
+        return;
+    };
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.send(sig);
     }
 }
 
@@ -688,15 +693,15 @@ unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) 
         return BOOL(1);
     }
     let list = &mut *(lparam.0 as *mut Vec<RunningAppInfo>);
-    if let Some((pid, process_name, exe_path, title)) = resolve_window_process(hwnd) {
-        if !process_name.is_empty() && !title.is_empty() {
-            list.push(RunningAppInfo {
-                pid,
-                process_name,
-                exe_path,
-                window_title: title,
-            });
-        }
+    if let Some((pid, process_name, exe_path, title)) = resolve_window_process(hwnd)
+        .filter(|(_, process_name, _, title)| !process_name.is_empty() && !title.is_empty())
+    {
+        list.push(RunningAppInfo {
+            pid,
+            process_name,
+            exe_path,
+            window_title: title,
+        });
     }
     BOOL(1)
 }
@@ -713,7 +718,10 @@ impl SystemInspector for WindowsSystemInspector {
         let mut seen = HashSet::new();
         let mut deduped = Vec::new();
         for item in raw_list {
-            let key = item.process_name.to_ascii_lowercase();
+            let key = (
+                item.exe_path.to_ascii_lowercase(),
+                item.window_title.clone(),
+            );
             if seen.insert(key) {
                 deduped.push(item);
             }
@@ -722,6 +730,11 @@ impl SystemInspector for WindowsSystemInspector {
             a.process_name
                 .to_ascii_lowercase()
                 .cmp(&b.process_name.to_ascii_lowercase())
+                .then_with(|| {
+                    a.window_title
+                        .to_ascii_lowercase()
+                        .cmp(&b.window_title.to_ascii_lowercase())
+                })
         });
         deduped
     }
@@ -751,11 +764,12 @@ impl SystemInspector for WindowsSystemInspector {
                         .to_string_lossy()
                         .into_owned();
                     let key = name.to_ascii_lowercase();
-                    if !seen.contains(&key) {
-                        if let Some(info) = match_conflicting_process(&name, watch_list) {
-                            seen.insert(key);
-                            found.push(info);
-                        }
+                    if let Some(info) = (!seen.contains(&key))
+                        .then(|| match_conflicting_process(&name, watch_list))
+                        .flatten()
+                    {
+                        seen.insert(key);
+                        found.push(info);
                     }
                     if Process32NextW(snap, &mut entry).is_err() {
                         break;

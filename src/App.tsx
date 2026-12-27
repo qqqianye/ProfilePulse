@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
 import { AboutView } from './components/AboutView';
 import { DashboardView } from './components/DashboardView';
@@ -42,12 +42,25 @@ export const App: React.FC = () => {
   const [config, setConfig] = useState<AppConfig>(EMPTY_CONFIG);
   const [snapshot, setSnapshot] = useState<RuntimeSnapshot>(EMPTY_SNAPSHOT);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string, isError = false) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast({ msg, isError });
-    window.setTimeout(() => {
-      setToast((prev) => (prev?.msg === msg ? null : prev));
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
     }, 3500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -64,17 +77,33 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    refreshAll();
+    let disposed = false;
     let unlisten: (() => void) | undefined;
+
+    refreshAll();
     api
       .onRuntimeUpdated(() => {
-        api.getRuntimeSnapshot().then(setSnapshot).catch(() => {});
+        if (disposed) return;
+        api
+          .getRuntimeSnapshot()
+          .then((snap) => {
+            if (!disposed) {
+              setSnapshot(snap);
+            }
+          })
+          .catch(() => {});
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {});
+
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [refreshAll]);

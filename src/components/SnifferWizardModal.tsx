@@ -75,6 +75,7 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
   const [saving, setSaving] = useState(false);
 
   const handleCloseModal = () => {
+    api.closeSnifferBrowser().catch(() => {});
     api.snifferReset().catch(() => {});
     onClose();
   };
@@ -140,6 +141,7 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
       active = false;
       window.clearInterval(poll);
       unlisten?.();
+      api.closeSnifferBrowser().catch(() => {});
       api.snifferReset().catch(() => {});
     };
   }, []);
@@ -375,7 +377,7 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
             )}
 
             <p className="text-[11px] text-slate-500">
-              内置浏览器固定跟随 Windows 系统代理。
+              内置浏览器固定跟随 Windows 系统代理，仅允许 HTTPS 或本机回环地址。
             </p>
           </div>
 
@@ -561,7 +563,11 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-3 gap-2.5 pt-1">
+              <div
+                className={`grid gap-2.5 pt-1 ${
+                  targetDeviceId === '__new__' ? 'grid-cols-2' : 'grid-cols-3'
+                }`}
+              >
                 <div>
                   <label className="mb-1 block text-[11px] text-slate-600">保存到设备</label>
                   <select
@@ -578,7 +584,7 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                   </select>
                 </div>
 
-                {targetDeviceId === '__new__' ? (
+                {targetDeviceId === '__new__' && (
                   <div>
                     <label className="mb-1 block text-[11px] text-slate-600">设备名称</label>
                     <input
@@ -588,17 +594,17 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                       className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-blue-500"
                     />
                   </div>
-                ) : (
-                  <div>
-                    <label className="mb-1 block text-[11px] text-slate-600">连接方式标签</label>
-                    <input
-                      value={transportLabel}
-                      onChange={(e) => setTransportLabel(e.target.value)}
-                      placeholder="2.4g / wired"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
-                    />
-                  </div>
                 )}
+
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-600">连接方式标签</label>
+                  <input
+                    value={transportLabel}
+                    onChange={(e) => setTransportLabel(e.target.value)}
+                    placeholder="2.4g / wired"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
+                  />
+                </div>
 
                 <div>
                   <label className="mb-1 block text-[11px] text-slate-600">动作名称</label>

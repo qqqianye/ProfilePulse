@@ -73,6 +73,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onConfigChange(cfg);
       onToast('设置已保存');
     } catch (e) {
+      setDraft(config.settings);
       onToast(String(e), true);
     }
   };
@@ -150,9 +151,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const msg = await api.installWindowsService();
       onToast(msg);
-      window.setTimeout(refreshServiceStatus, 1500);
+      await refreshServiceStatus();
     } catch (e) {
       onToast(String(e), true);
+      await refreshServiceStatus();
     } finally {
       setServiceBusy(false);
     }
@@ -163,9 +165,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const msg = await api.uninstallWindowsService();
       onToast(msg);
-      window.setTimeout(refreshServiceStatus, 1500);
+      await refreshServiceStatus();
     } catch (e) {
       onToast(String(e), true);
+      await refreshServiceStatus();
     } finally {
       setServiceBusy(false);
     }
@@ -210,7 +213,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         <p className="text-xs text-slate-500">
-          注册为系统服务（ProfilePulseService）后，开机自动启动并拉起托盘进程，可避免部分高权限全屏程序切档受限。注册或卸载时会弹出管理员权限确认（UAC），卸载或移动程序目录前请先停止并卸载服务。
+          注册为系统服务（ProfilePulseService）时会将当前程序部署至受管理员权限保护的{' '}
+          <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-700">
+            %ProgramFiles%\ProfilePulse
+          </code>{' '}
+          目录，开机自动启动并以高权限拉起托盘进程，可避免高权限全屏程序切档受限。更新版本后再次点击「注册并启动服务」即可覆盖更新；注册或卸载时会弹出管理员权限确认（UAC）。
         </p>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -255,8 +262,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="flex items-center justify-between border-t border-slate-100 pt-4">
           <div>
-            <div className="text-sm font-medium text-slate-900">启动时最小化到托盘</div>
-            <div className="text-xs text-slate-500">自动启动后不弹出主设置窗口，仅驻留托盘</div>
+            <div className="text-sm font-medium text-slate-900">开机自启时最小化到托盘</div>
+            <div className="text-xs text-slate-500">
+              开机自动启动时不弹出主设置窗口，仅驻留托盘（手动双击程序仍会打开主窗口）
+            </div>
           </div>
           <input
             type="checkbox"

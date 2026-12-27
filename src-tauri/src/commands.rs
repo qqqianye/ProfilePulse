@@ -3,13 +3,14 @@ use crate::config::{
     merge_missing_case_insensitive, AppConfig, AppRule, DeviceConfig, HidPacket, RuleBinding,
     Settings,
 };
-use serde::{Deserialize, Serialize};
-use crate::hid::{ConnectedHidDevice, DispatchOutcome};
+use crate::hid::DispatchOutcome;
 use crate::logger;
-use crate::platform::{ConflictingDriverInfo, RunningAppInfo};
-use crate::runtime::{CoreRuntime, RuntimeSnapshot};
-use crate::sniffer::{CapturedRawPacket, SnifferStatusSnapshot};
+use crate::platform::RunningAppInfo;
+use crate::runtime::{CoreRuntime, RuntimeSnapshot, LOCK_DEFAULT_RULE_ID};
+use crate::sniffer::SnifferStatusSnapshot;
 use crate::webview_sniffer;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,6 +22,40 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Synchronize OS autostart state only when the desired state differs from the current state,
+/// preventing `disable()` from failing with `os error 2` when the Run registry value is absent.
+fn sync_autostart(app: &AppHandle, desired: bool) -> Result<(), String> {
+    let autostart_mgr = app.autolaunch();
+    let current = autostart_mgr.is_enabled().unwrap_or(false);
+    if desired && !current {
+        autostart_mgr
+            .enable()
+            .map_err(|e| format!("开启开机自启失败：{e}"))?;
+    } else if !desired && current {
+        autostart_mgr
+            .disable()
+            .map_err(|e| format!("关闭开机自启失败：{e}"))?;
+    }
+    Ok(())
+}
+
+/// Remove bindings referencing `(device_id, removed_action_id)` from all rules and default bindings.
+fn prune_removed_device_actions(
+    cfg: &mut AppConfig,
+    device_id: &str,
+    removed_actions: &HashSet<String>,
+) {
+    if removed_actions.is_empty() {
+        return;
+    }
+    for rule in &mut cfg.rules {
+        rule.bindings
+            .retain(|b| !(b.device_id == device_id && removed_actions.contains(&b.action_id)));
+    }
+    cfg.default_bindings
+        .retain(|b| !(b.device_id == device_id && removed_actions.contains(&b.action_id)));
 }
 
 #[tauri::command]
@@ -40,6 +75,7 @@ pub fn set_paused(
     paused: bool,
 ) -> RuntimeSnapshot {
     runtime.set_paused(paused);
+    crate::sync_tray_pause_menu_text(&app, paused);
     let _ = app.emit("runtime-updated", ());
     runtime.snapshot()
 }
@@ -69,13 +105,6 @@ pub fn clear_logs(app: AppHandle, runtime: State<'_, Arc<CoreRuntime>>) {
 }
 
 #[tauri::command]
-pub fn get_log_file_path() -> String {
-    logger::default_log_file_path()
-        .to_string_lossy()
-        .into_owned()
-}
-
-#[tauri::command]
 pub fn export_logs_to_path(dest_path: String) -> Result<String, String> {
     let path = PathBuf::from(dest_path.trim());
     let bytes = logger::export_logs_to_path(&path)?;
@@ -100,9 +129,12 @@ pub async fn install_windows_service() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         tracing::info!("User requested Windows service installation.");
-        crate::platform::windows_service::request_install_service_elevated()?;
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        Ok("已请求管理员权限注册并启动 Windows 服务".to_string())
+        tokio::task::spawn_blocking(
+            crate::platform::windows_service::request_install_service_elevated,
+        )
+        .await
+        .map_err(|e| format!("等待管理员权限操作失败: {e}"))??;
+        Ok("Windows 服务已注册并启动".to_string())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -115,9 +147,12 @@ pub async fn uninstall_windows_service() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         tracing::info!("User requested Windows service uninstallation.");
-        crate::platform::windows_service::request_uninstall_service_elevated()?;
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        Ok("已请求管理员权限停止并卸载 Windows 服务".to_string())
+        tokio::task::spawn_blocking(
+            crate::platform::windows_service::request_uninstall_service_elevated,
+        )
+        .await
+        .map_err(|e| format!("等待管理员权限操作失败: {e}"))??;
+        Ok("Windows 服务已停止并卸载".to_string())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -131,18 +166,41 @@ pub fn upsert_device(
     runtime: State<'_, Arc<CoreRuntime>>,
     device: DeviceConfig,
 ) -> Result<AppConfig, String> {
-    tracing::info!("Upserting device '{}' ({})", device.name, device.device_id);
-    let mut cfg = runtime.get_config();
-    if let Some(existing) = cfg
-        .devices
-        .iter_mut()
-        .find(|d| d.device_id == device.device_id)
-    {
-        *existing = device;
-    } else {
-        cfg.devices.push(device);
-    }
-    runtime.update_config(cfg.clone())?;
+    device.validate()?;
+    let device_id = device.device_id.clone();
+    tracing::info!("Upserting device '{}' ({})", device.name, device_id);
+
+    let (cfg, ()) = runtime.mutate_config(|cfg| {
+        let removed_actions: HashSet<String> = cfg
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map(|old| {
+                old.actions
+                    .keys()
+                    .filter(|k| !device.actions.contains_key(*k))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(existing) = cfg.devices.iter_mut().find(|d| d.device_id == device_id) {
+            *existing = device;
+        } else {
+            cfg.devices.push(device);
+        }
+
+        prune_removed_device_actions(cfg, &device_id, &removed_actions);
+        Ok(())
+    })?;
+
+    runtime
+        .hid_manager
+        .lock()
+        .unwrap()
+        .reset_device_state(&device_id);
+    runtime.sync_wake_monitor();
+    runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
 }
@@ -154,14 +212,21 @@ pub fn delete_device(
     device_id: String,
 ) -> Result<AppConfig, String> {
     tracing::info!("Deleting device '{device_id}'");
-    let mut cfg = runtime.get_config();
-    cfg.devices.retain(|d| d.device_id != device_id);
-    for rule in &mut cfg.rules {
-        rule.bindings.retain(|b| b.device_id != device_id);
-    }
-    cfg.default_bindings.retain(|b| b.device_id != device_id);
-    runtime.hid_manager.lock().unwrap().reset_device_state(&device_id);
-    runtime.update_config(cfg.clone())?;
+    let (cfg, ()) = runtime.mutate_config(|cfg| {
+        cfg.devices.retain(|d| d.device_id != device_id);
+        for rule in &mut cfg.rules {
+            rule.bindings.retain(|b| b.device_id != device_id);
+        }
+        cfg.default_bindings.retain(|b| b.device_id != device_id);
+        Ok(())
+    })?;
+    runtime
+        .hid_manager
+        .lock()
+        .unwrap()
+        .reset_device_state(&device_id);
+    runtime.sync_wake_monitor();
+    runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
 }
@@ -173,13 +238,15 @@ pub fn upsert_rule(
     rule: AppRule,
 ) -> Result<AppConfig, String> {
     tracing::info!("Upserting rule '{}' (pattern={})", rule.name, rule.pattern);
-    let mut cfg = runtime.get_config();
-    if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
-        *existing = rule;
-    } else {
-        cfg.rules.push(rule);
-    }
-    runtime.update_config(cfg.clone())?;
+    let (cfg, ()) = runtime.mutate_config(|cfg| {
+        if let Some(existing) = cfg.rules.iter_mut().find(|r| r.id == rule.id) {
+            *existing = rule;
+        } else {
+            cfg.rules.push(rule);
+        }
+        Ok(())
+    })?;
+    runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
 }
@@ -191,15 +258,17 @@ pub fn delete_rule(
     rule_id: String,
 ) -> Result<AppConfig, String> {
     tracing::info!("Deleting rule '{rule_id}'");
-    let mut cfg = runtime.get_config();
-    cfg.rules.retain(|r| r.id != rule_id);
+    let (cfg, ()) = runtime.mutate_config(|cfg| {
+        cfg.rules.retain(|r| r.id != rule_id);
+        Ok(())
+    })?;
     {
         let mut locked = runtime.locked_rule_id.lock().unwrap();
         if locked.as_deref() == Some(rule_id.as_str()) {
             *locked = None;
         }
     }
-    runtime.update_config(cfg.clone())?;
+    runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
 }
@@ -210,10 +279,15 @@ pub fn update_default_bindings(
     runtime: State<'_, Arc<CoreRuntime>>,
     bindings: Vec<RuleBinding>,
 ) -> Result<AppConfig, String> {
-    tracing::info!("Updating default fallback bindings ({} items)", bindings.len());
-    let mut cfg = runtime.get_config();
-    cfg.default_bindings = bindings;
-    runtime.update_config(cfg.clone())?;
+    tracing::info!(
+        "Updating default fallback bindings ({} items)",
+        bindings.len()
+    );
+    let (cfg, ()) = runtime.mutate_config(|cfg| {
+        cfg.default_bindings = bindings;
+        Ok(())
+    })?;
+    runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
 }
@@ -224,16 +298,12 @@ pub fn update_settings(
     runtime: State<'_, Arc<CoreRuntime>>,
     settings: Settings,
 ) -> Result<AppConfig, String> {
-    let autostart_mgr = app.autolaunch();
-    if settings.autostart {
-        let _ = autostart_mgr.enable();
-    } else {
-        let _ = autostart_mgr.disable();
-    }
+    sync_autostart(&app, settings.autostart)?;
 
-    let mut cfg = runtime.get_config();
-    cfg.settings = settings;
-    runtime.update_config(cfg.clone())?;
+    let (cfg, ()) = runtime.mutate_config(|cfg| {
+        cfg.settings = settings;
+        Ok(())
+    })?;
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
 }
@@ -258,20 +328,21 @@ pub fn merge_default_processes(
     runtime: State<'_, Arc<CoreRuntime>>,
     kind: DefaultProcessListKind,
 ) -> Result<MergeDefaultsResult, String> {
-    let mut cfg = runtime.get_config();
-    let added_count = match kind {
-        DefaultProcessListKind::Ignored => merge_missing_case_insensitive(
-            &mut cfg.settings.ignored_processes,
-            default_ignored_processes(),
-        ),
-        DefaultProcessListKind::Conflicting => merge_missing_case_insensitive(
-            &mut cfg.settings.conflicting_processes,
-            default_conflicting_processes(),
-        ),
-    };
+    let (cfg, added_count) = runtime.mutate_config(|cfg| {
+        let added = match kind {
+            DefaultProcessListKind::Ignored => merge_missing_case_insensitive(
+                &mut cfg.settings.ignored_processes,
+                default_ignored_processes(),
+            ),
+            DefaultProcessListKind::Conflicting => merge_missing_case_insensitive(
+                &mut cfg.settings.conflicting_processes,
+                default_conflicting_processes(),
+            ),
+        };
+        Ok(added)
+    })?;
     if added_count > 0 {
         tracing::info!("Merged {added_count} default {:?} processes.", kind);
-        runtime.update_config(cfg.clone())?;
         let _ = app.emit("runtime-updated", ());
     }
     Ok(MergeDefaultsResult {
@@ -293,34 +364,34 @@ pub fn import_config_json(
 ) -> Result<AppConfig, String> {
     let parsed: AppConfig =
         serde_json::from_str(&raw_json).map_err(|e| format!("配置 JSON 格式无效: {e}"))?;
-    runtime.update_config(parsed.clone())?;
+    parsed.validate()?;
+
+    sync_autostart(&app, parsed.settings.autostart)?;
+
+    let (cfg, ()) = runtime.mutate_config(|cfg| {
+        *cfg = parsed;
+        Ok(())
+    })?;
+
+    runtime.hid_manager.lock().unwrap().clear_all_states();
+    runtime.sync_wake_monitor();
+    {
+        let mut locked = runtime.locked_rule_id.lock().unwrap();
+        if locked
+            .as_deref()
+            .is_some_and(|id| id != LOCK_DEFAULT_RULE_ID && !cfg.rules.iter().any(|r| r.id == id))
+        {
+            *locked = None;
+        }
+    }
+    runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
-    Ok(parsed)
+    Ok(cfg)
 }
 
 #[tauri::command]
 pub fn list_running_apps(runtime: State<'_, Arc<CoreRuntime>>) -> Vec<RunningAppInfo> {
     runtime.system_inspector.list_running_apps()
-}
-
-#[tauri::command]
-pub fn list_connected_hid_devices(
-    runtime: State<'_, Arc<CoreRuntime>>,
-) -> Result<Vec<ConnectedHidDevice>, String> {
-    runtime
-        .hid_executor
-        .enumerate_devices()
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn detect_conflicting_drivers(
-    runtime: State<'_, Arc<CoreRuntime>>,
-) -> Vec<ConflictingDriverInfo> {
-    let cfg = runtime.get_config();
-    runtime
-        .system_inspector
-        .detect_conflicting_drivers(&cfg.settings.conflicting_processes)
 }
 
 #[tauri::command]
@@ -353,19 +424,21 @@ pub async fn test_device_action(
         .cloned()
         .ok_or_else(|| format!("未找到设备 '{device_id}'"))?;
 
-    let mut mgr = runtime.hid_manager.lock().unwrap();
-    let outcome = mgr.apply_action(&dev, &action_id, true, runtime.hid_executor.as_ref());
-    drop(mgr);
+    let outcome = runtime.dispatch_single_action(&dev, &action_id, true);
+    runtime.sync_wake_monitor();
     let _ = app.emit("runtime-updated", ());
 
     match outcome {
         DispatchOutcome::Applied {
             transport,
             packets_sent,
-        } => Ok(format!("测试成功：通过 {transport} 发送 {packets_sent} 条报文")),
+        } => Ok(format!(
+            "测试成功：通过 {transport} 发送 {packets_sent} 条报文"
+        )),
         DispatchOutcome::DeferredPending { reason } => Err(format!(
             "发送失败（设备可能未连接、休眠中或被其他程序占用）：{reason}"
         )),
+        DispatchOutcome::Failed { reason } => Err(format!("配置无效，无法发送：{reason}")),
         DispatchOutcome::ActionMissing => Err(format!("动作 '{action_id}' 不存在")),
         DispatchOutcome::SkippedIdempotent => Ok("状态一致".into()),
     }
@@ -381,9 +454,12 @@ pub async fn test_raw_packets(
     usage: String,
     packets: Vec<HidPacket>,
 ) -> Result<String, String> {
-    tracing::info!("Testing raw packets: vid={vid} pid={pid} count={}", packets.len());
-    if webview_sniffer::close_sniffer_window(&app) {
-        tokio::time::sleep(Duration::from_millis(160)).await;
+    tracing::info!(
+        "Testing raw packets: vid={vid} pid={pid} count={}",
+        packets.len()
+    );
+    if packets.is_empty() {
+        return Err("待发送报文列表不能为空".to_string());
     }
 
     let matcher = crate::config::HidMatcher {
@@ -393,6 +469,15 @@ pub async fn test_raw_packets(
         usage_page,
         usage,
     };
+    matcher.validate()?;
+    for (idx, pkt) in packets.iter().enumerate() {
+        pkt.validate()
+            .map_err(|e| format!("第 {} 条报文无效：{e}", idx + 1))?;
+    }
+
+    if webview_sniffer::close_sniffer_window(&app) {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+    }
 
     let stats = runtime
         .hid_executor
@@ -446,6 +531,7 @@ pub fn sniffer_start_recording(
     session.start_recording(now_epoch_ms(), is_verification_pass);
     let snap = session.snapshot();
     drop(session);
+    runtime.notify_loop_wake();
     let _ = app.emit("sniffer-updated", ());
     snap
 }
@@ -468,16 +554,61 @@ pub fn sniffer_get_status(runtime: State<'_, Arc<CoreRuntime>>) -> SnifferStatus
     runtime.sniffer.lock().unwrap().snapshot()
 }
 
-#[tauri::command]
-pub fn sniffer_inject_test_packet(
-    app: AppHandle,
-    runtime: State<'_, Arc<CoreRuntime>>,
-    packet: CapturedRawPacket,
-) -> SnifferStatusSnapshot {
-    let mut session = runtime.sniffer.lock().unwrap();
-    let _ = session.ingest_packet(packet);
-    let snap = session.snapshot();
-    drop(session);
-    let _ = app.emit("sniffer-updated", ());
-    snap
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MatchType;
+
+    #[test]
+    fn prune_removed_device_actions_cleans_rules_and_default_bindings() {
+        let mut cfg = AppConfig::default();
+        cfg.rules.push(AppRule {
+            id: "r1".into(),
+            name: "Game".into(),
+            match_type: MatchType::ProcessName,
+            pattern: "game.exe".into(),
+            extra_patterns: vec![],
+            window_title_contains: String::new(),
+            enabled: true,
+            bindings: vec![
+                RuleBinding {
+                    device_id: "mouse-1".into(),
+                    action_id: "profile_deleted".into(),
+                },
+                RuleBinding {
+                    device_id: "mouse-1".into(),
+                    action_id: "profile_keep".into(),
+                },
+                RuleBinding {
+                    device_id: "kb-1".into(),
+                    action_id: "profile_deleted".into(),
+                },
+            ],
+        });
+        cfg.default_bindings = vec![
+            RuleBinding {
+                device_id: "mouse-1".into(),
+                action_id: "profile_deleted".into(),
+            },
+            RuleBinding {
+                device_id: "kb-1".into(),
+                action_id: "profile_deleted".into(),
+            },
+        ];
+
+        let removed = HashSet::from(["profile_deleted".to_string()]);
+        prune_removed_device_actions(&mut cfg, "mouse-1", &removed);
+
+        assert_eq!(cfg.rules[0].bindings.len(), 2);
+        assert!(cfg.rules[0]
+            .bindings
+            .iter()
+            .any(|b| b.device_id == "mouse-1" && b.action_id == "profile_keep"));
+        assert!(cfg.rules[0]
+            .bindings
+            .iter()
+            .any(|b| b.device_id == "kb-1" && b.action_id == "profile_deleted"));
+        assert_eq!(cfg.default_bindings.len(), 1);
+        assert_eq!(cfg.default_bindings[0].device_id, "kb-1");
+    }
 }

@@ -25,7 +25,7 @@ profilepulse/
 - **Alt+Tab 与瞬态窗口保护**：自动识别 `Alt+Tab` 任务切换界面及忽略列表中的系统进程，长时间停留也不会误触发回退默认配置。
 - **网页驱动抓包与去噪**：打开外设网页驱动时固定跟随 Windows 系统代理；录制过程自动过滤心跳/电量轮询噪声、截取 300ms 有效指令，并支持二次对比验证与实时原始报文手动选用。
 - **多连接方式与无线休眠补切**：同一设备支持绑定多个 `VID/PID/UsagePage/Usage` 匹配器（如 2.4G 接收器与有线模式共用动作）；无线外设休眠导致发送失败时，按需监听唤醒并在重连后自动补发。
-- **Windows 服务支持**：可在「系统设置」中一键注册或卸载 `ProfilePulseService` 系统服务，实现开机高权限自动启动；也支持命令行管理：
+- **Windows 服务支持**：可在「系统设置」中一键注册或卸载 `ProfilePulseService` 系统服务，实现开机高权限自动启动。注册服务时会将程序复制部署至受管理员权限保护的 `%ProgramFiles%\ProfilePulse\ProfilePulse.exe`；更新版本后重新点击注册即可覆盖更新，卸载服务时会同步尝试清理该部署文件。也支持命令行管理：
   - `ProfilePulse.exe --install-service`（需管理员权限）
   - `ProfilePulse.exe --uninstall-service`（需管理员权限）
 - **统一日志与导出**：所有关键运行状态、切换记录与错误信息统一写入 `%APPDATA%\ProfilePulse\logs\profilepulse.log`（限制单文件最大 1MB，最多保留 1 个），可在「系统设置」中一键导出到指定位置。
