@@ -207,10 +207,8 @@ mod tests {
 
     #[test]
     fn single_log_file_trims_when_exceeding_limit() {
-        let tmp = std::env::temp_dir().join(format!(
-            "profilepulse_log_test_{}.log",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("profilepulse_log_test_{}.log", std::process::id()));
         let mut content = String::new();
         for i in 0..2000 {
             content.push_str(&format!("line-{i:04}: sample log payload\n"));

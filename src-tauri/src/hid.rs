@@ -1,4 +1,7 @@
-use crate::config::{DeviceConfig, HidMatcher, HidPacket, HidReportType};
+use crate::config::{
+    validate_packets, DeviceConfig, HidMatcher, HidMatcherKey, HidPacket, HidReportType,
+    RuleBinding,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -46,8 +49,6 @@ pub trait HidExecutor: Send + Sync {
     fn enumerate_devices(&self) -> Result<Vec<ConnectedHidDevice>, HidError>;
 }
 
-type HidMatcherKey = (u16, u16, u16, u16);
-
 /// Native `hidapi` executor using short-lived device handles and a cached device path map:
 /// tries `open_path` directly on cache hit, and falls back to filtered `add_devices(vid, pid)` on miss.
 pub struct HidApiExecutor {
@@ -69,19 +70,10 @@ impl HidApiExecutor {
     ) -> Result<(hidapi::HidDevice, String), HidError> {
         let mut parsed_matchers = Vec::with_capacity(matchers.len());
         for matcher in matchers {
-            let vid = matcher
-                .vid_u16()
+            let key = matcher
+                .key()
                 .map_err(|e| HidError::InvalidConfig(e.to_string()))?;
-            let pid = matcher
-                .pid_u16()
-                .map_err(|e| HidError::InvalidConfig(e.to_string()))?;
-            let usage_page = matcher
-                .usage_page_u16()
-                .map_err(|e| HidError::InvalidConfig(e.to_string()))?;
-            let usage = matcher
-                .usage_u16()
-                .map_err(|e| HidError::InvalidConfig(e.to_string()))?;
-            parsed_matchers.push(((vid, pid, usage_page, usage), matcher.transport.clone()));
+            parsed_matchers.push((key, matcher.transport.clone()));
         }
 
         let mut api_guard = self.api.lock().unwrap();
@@ -93,42 +85,49 @@ impl HidApiExecutor {
         }
         let api = api_guard.as_mut().unwrap();
 
-        // Fast path: try cached device path directly without USB enumeration.
-        for (key, transport) in &parsed_matchers {
-            let cached_path = self.path_cache.lock().unwrap().get(key).cloned();
+        let mut first_error = None;
+        // 每个匹配器先尝试缓存路径，再枚举对应 VID/PID，保持配置中的优先级。
+        for (key, transport) in parsed_matchers {
+            let cached_path = self.path_cache.lock().unwrap().get(&key).cloned();
             if let Some(path) = cached_path {
                 if let Ok(device) = api.open_path(&path) {
-                    return Ok((device, transport.clone()));
+                    return Ok((device, transport));
                 }
-                // Cached path is stale (device reconnected on another port/handle); evict it.
-                self.path_cache.lock().unwrap().remove(key);
+                self.path_cache.lock().unwrap().remove(&key);
             }
-        }
 
-        // Slow path: filtered enumeration by (vid, pid) only.
-        for (key, transport) in parsed_matchers {
             let (vid, pid, usage_page, usage) = key;
-            api.reset_devices()
-                .map_err(|e| HidError::Io(e.to_string()))?;
-            api.add_devices(vid, pid)
-                .map_err(|e| HidError::Io(e.to_string()))?;
+            if let Err(error) = api.reset_devices().and_then(|()| api.add_devices(vid, pid)) {
+                first_error.get_or_insert_with(|| {
+                    HidError::Io(format!("{transport}: device enumeration failed: {error}"))
+                });
+                continue;
+            }
 
-            if let Some(info) = api.device_list().find(|d| {
+            for info in api.device_list().filter(|d| {
                 d.vendor_id() == vid
                     && d.product_id() == pid
                     && d.usage_page() == usage_page
                     && d.usage() == usage
             }) {
-                let path = info.path().to_owned();
-                let device = api
-                    .open_path(&path)
-                    .map_err(|e| HidError::Io(format!("open_path failed: {e}")))?;
-                self.path_cache.lock().unwrap().insert(key, path);
-                return Ok((device, transport));
+                match api.open_path(info.path()) {
+                    Ok(device) => {
+                        self.path_cache
+                            .lock()
+                            .unwrap()
+                            .insert(key, info.path().to_owned());
+                        return Ok((device, transport));
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| {
+                            HidError::Io(format!("{transport}: open_path failed: {error}"))
+                        });
+                    }
+                }
             }
         }
 
-        Err(HidError::DeviceNotFound)
+        Err(first_error.unwrap_or(HidError::DeviceNotFound))
     }
 }
 
@@ -147,9 +146,7 @@ impl HidExecutor for HidApiExecutor {
         if matchers.is_empty() {
             return Err(HidError::InvalidConfig("Device has no matchers".into()));
         }
-        if packets.is_empty() {
-            return Err(HidError::InvalidConfig("Action has no packets".into()));
-        }
+        validate_packets(packets).map_err(HidError::InvalidConfig)?;
 
         // Validate and pre-build wire buffers before touching hardware so invalid configs fail fast.
         let mut wire_packets = Vec::with_capacity(packets.len());
@@ -231,10 +228,17 @@ pub struct DeviceRuntimeState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchOutcome {
-    Applied { transport: String, packets_sent: usize },
+    Applied {
+        transport: String,
+        packets_sent: usize,
+    },
     SkippedIdempotent,
-    DeferredPending { reason: String },
-    Failed { reason: String },
+    DeferredPending {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
     ActionMissing,
 }
 
@@ -270,12 +274,48 @@ impl HidDispatchManager {
         self.states.values().any(|s| s.pending_action.is_some())
     }
 
+    pub fn is_pending(&self, device_id: &str, action_id: &str) -> bool {
+        self.states
+            .get(device_id)
+            .and_then(|s| s.pending_action.as_deref())
+            == Some(action_id)
+    }
+
     pub fn reset_device_state(&mut self, device_id: &str) {
         self.states.remove(device_id);
     }
 
     pub fn clear_all_states(&mut self) {
         self.states.clear();
+    }
+
+    // 切换目标后，仅保留仍有绑定的待补发动作和错误，已成功发送的状态仍可用于去重。
+    pub fn retain_pending_for(&mut self, bindings: &[RuleBinding]) {
+        for state in self.states.values_mut() {
+            let is_outdated = |action_id: &str| {
+                !bindings.iter().any(|binding| {
+                    binding.device_id == state.device_id && binding.action_id == action_id
+                })
+            };
+            let stale_pending = state.pending_action.as_deref().is_some_and(is_outdated);
+            let stale_desired = state.desired_action.as_deref().is_some_and(is_outdated);
+            if stale_pending {
+                state.pending_action = None;
+            }
+            if stale_desired {
+                state.desired_action = None;
+            }
+            if stale_pending || stale_desired {
+                state.last_error = None;
+            }
+        }
+    }
+
+    // 手动下发可能改变设备配置，使下一次自动切换重新发送。
+    pub fn invalidate_device_actual(&mut self, device_id: &str) {
+        if let Some(state) = self.states.get_mut(device_id) {
+            state.actual_action = None;
+        }
     }
 
     /// Clear cached `actual_action` on all devices (e.g. after Windows sleep resume or session unlock)
@@ -336,13 +376,13 @@ impl HidDispatchManager {
         action_id: &str,
         result: Result<HidSendStats, HidError>,
     ) -> DispatchOutcome {
-        let entry = self
-            .states
-            .entry(device_id.to_string())
-            .or_insert_with(|| DeviceRuntimeState {
-                device_id: device_id.to_string(),
-                ..Default::default()
-            });
+        let entry =
+            self.states
+                .entry(device_id.to_string())
+                .or_insert_with(|| DeviceRuntimeState {
+                    device_id: device_id.to_string(),
+                    ..Default::default()
+                });
 
         match result {
             Ok(stats) => {
@@ -362,6 +402,7 @@ impl HidDispatchManager {
             }
             Err(err) => {
                 let reason = err.to_string();
+                entry.actual_action = None;
                 entry.pending_action = Some(action_id.to_string());
                 entry.last_error = Some(reason.clone());
                 DispatchOutcome::DeferredPending { reason }
@@ -443,11 +484,13 @@ impl HidDispatchManager {
     }
 }
 
+type SentPackets = Vec<(String, Vec<HidPacket>)>;
+
 /// Mock HID executor for automated testing and non-hardware environments.
 #[derive(Debug, Default, Clone)]
 pub struct MockHidExecutor {
     pub online: Arc<Mutex<bool>>,
-    pub sent_log: Arc<Mutex<Vec<(String, Vec<HidPacket>)>>>,
+    pub sent_log: Arc<Mutex<SentPackets>>,
 }
 
 impl MockHidExecutor {
@@ -479,9 +522,7 @@ impl HidExecutor for MockHidExecutor {
         for matcher in matchers {
             matcher.validate().map_err(HidError::InvalidConfig)?;
         }
-        for pkt in packets {
-            pkt.validate().map_err(HidError::InvalidConfig)?;
-        }
+        validate_packets(packets).map_err(HidError::InvalidConfig)?;
         if !*self.online.lock().unwrap() {
             return Err(HidError::DeviceNotFound);
         }
@@ -559,7 +600,13 @@ mod tests {
         let mut mgr = HidDispatchManager::new();
 
         let first = mgr.apply_action(&dev, "profile_2", false, &mock);
-        assert!(matches!(first, DispatchOutcome::Applied { packets_sent: 1, .. }));
+        assert!(matches!(
+            first,
+            DispatchOutcome::Applied {
+                packets_sent: 1,
+                ..
+            }
+        ));
         assert_eq!(mock.sent_count(), 1);
 
         let second = mgr.apply_action(&dev, "profile_2", false, &mock);

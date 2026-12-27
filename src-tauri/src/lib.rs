@@ -34,7 +34,7 @@ pub fn sync_tray_pause_menu_text(app: &AppHandle, paused: bool) {
         } else {
             "暂停自动切换"
         });
-    }
+    };
 }
 
 pub fn request_app_exit(app: &AppHandle, runtime: &CoreRuntime) {
@@ -93,18 +93,15 @@ pub fn open_or_focus_main_window(app: &AppHandle) {
     }
 
     tracing::info!("Building main window...");
-    let builder = WebviewWindowBuilder::new(
-        app,
-        MAIN_WINDOW_LABEL,
-        WebviewUrl::App("index.html".into()),
-    )
-    .title("ProfilePulse")
-    .inner_size(1080.0, 720.0)
-    .min_inner_size(920.0, 620.0)
-    .maximizable(false)
-    .visible(true)
-    .focused(true)
-    .center();
+    let builder =
+        WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
+            .title("ProfilePulse")
+            .inner_size(1080.0, 720.0)
+            .min_inner_size(920.0, 620.0)
+            .maximizable(false)
+            .visible(true)
+            .focused(true)
+            .center();
 
     let build_res = match Image::from_bytes(include_bytes!("../icons/32x32.png")) {
         Ok(icon) => builder.icon(icon).and_then(|b| b.build()),
@@ -148,6 +145,8 @@ pub fn run() {
     // Handle Windows Service modes before initializing Tauri UI/tray.
     #[cfg(target_os = "windows")]
     {
+        // 从设置页提权启动的子进程直接返回退出码，提示由主窗口统一显示。
+        let silent = args.iter().any(|a| a == "--silent-service-operation");
         if args.iter().any(|a| a == "--service") {
             tracing::info!("Starting in Windows Service mode...");
             if let Err(e) = platform::windows_service::run_windows_service_dispatcher() {
@@ -158,6 +157,7 @@ pub fn run() {
         }
         if args.iter().any(|a| a == "--install-service") {
             match platform::windows_service::install_and_start_service() {
+                Ok(()) if silent => {}
                 Ok(()) => show_dialog(
                     "ProfilePulse",
                     "Windows 服务已注册并启动，后续将在开机登录时自动运行。",
@@ -165,7 +165,9 @@ pub fn run() {
                 ),
                 Err(e) => {
                     tracing::error!("Install service failed: {e}");
-                    show_dialog("ProfilePulse 服务注册失败", &e, true);
+                    if !silent {
+                        show_dialog("ProfilePulse 服务注册失败", &e, true);
+                    }
                     std::process::exit(1);
                 }
             }
@@ -173,10 +175,13 @@ pub fn run() {
         }
         if args.iter().any(|a| a == "--uninstall-service") {
             match platform::windows_service::uninstall_service() {
+                Ok(()) if silent => {}
                 Ok(()) => show_dialog("ProfilePulse", "Windows 服务已停止并卸载。", false),
                 Err(e) => {
                     tracing::error!("Uninstall service failed: {e}");
-                    show_dialog("ProfilePulse 服务卸载失败", &e, true);
+                    if !silent {
+                        show_dialog("ProfilePulse 服务卸载失败", &e, true);
+                    }
                     std::process::exit(1);
                 }
             }
@@ -211,7 +216,10 @@ pub fn run() {
 
     let app_result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            if argv.iter().any(|a| a == "--autostart" || a == "--minimized") {
+            if argv
+                .iter()
+                .any(|a| a == "--autostart" || a == "--minimized")
+            {
                 tracing::info!(
                     "Second silent instance detected (argv={:?}); ignoring without stealing focus.",
                     argv
@@ -251,6 +259,7 @@ pub fn run() {
             commands::get_config_dir_path,
             commands::open_config_directory,
             commands::test_device_action,
+            commands::retry_device_action,
             commands::test_raw_packets,
             commands::open_sniffer_browser,
             commands::close_sniffer_browser,

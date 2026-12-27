@@ -2,11 +2,11 @@ use crate::engine::ForegroundApp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+pub mod mock;
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "windows")]
 pub mod windows_service;
-pub mod mock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

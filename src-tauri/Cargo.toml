@@ -1,11 +1,11 @@
 [package]
 name = "profilepulse"
-version = "0.2.1"
+version = "0.2.2"
 description = "Universal peripheral profile switcher for Windows"
 authors = ["ProfilePulse Contributors"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.97"
 
 [lib]
 name = "profilepulse_lib"

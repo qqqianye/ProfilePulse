@@ -164,9 +164,9 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleQuickTest = async (deviceId: string, actionId: string) => {
+  const handleRetryDeviceAction = async (deviceId: string, actionId: string) => {
     try {
-      const msg = await api.testDeviceAction(deviceId, actionId);
+      const msg = await api.retryDeviceAction(deviceId, actionId);
       showToast(msg);
     } catch (e) {
       showToast(String(e), true);
@@ -190,7 +190,7 @@ export const App: React.FC = () => {
           <DashboardView
             snapshot={snapshot}
             config={config}
-            onQuickTest={handleQuickTest}
+            onRetryDeviceAction={handleRetryDeviceAction}
             onSetLockedRule={handleSetLockedRule}
             onNavigate={setActiveTab}
           />

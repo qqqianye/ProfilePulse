@@ -1,12 +1,13 @@
 use crate::config::{
-    default_config_path, load_config_from_path, save_config_to_path, AppConfig,
+    default_config_path, load_config_from_path, save_config_to_path, AppConfig, DeviceConfig,
+    HidMatcher, HidMatcherKey, HidPacket, RuleBinding, LOCK_DEFAULT_RULE_ID,
 };
 use crate::engine::{
     match_rule, DebounceStateMachine, EngineDecision, ForegroundApp, SwitchLogBuffer,
     SwitchLogEntry, SwitchStatus, SwitchTarget,
 };
 use crate::hid::{
-    DeviceRuntimeState, DispatchOutcome, HidDispatchManager, HidExecutor, PrepareDispatch,
+    DeviceRuntimeState, DispatchOutcome, HidDispatchManager, HidError, HidExecutor, PrepareDispatch,
 };
 use crate::platform::{
     ConflictingDriverInfo, ForegroundWatcher, SystemInspector, WakeMonitor, WakeSignal,
@@ -14,19 +15,19 @@ use crate::platform::{
 use crate::sniffer::SnifferSession;
 use chrono::Local;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 
 const WAKE_RETRY_MIN_INTERVAL_MS: u64 = 250;
 const SWITCH_LOG_CAPACITY: usize = 200;
 const VERIFY_WATCHDOG_DELAY_MS: u64 = 1_800;
 const SNIFFER_TIMER_STEP_MS: u64 = 50;
 const CONFLICT_CACHE_TTL: Duration = Duration::from_secs(3);
-pub const LOCK_DEFAULT_RULE_ID: &str = "__default__";
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -72,6 +73,8 @@ pub struct CoreRuntime {
     pub system_inspector: Arc<dyn SystemInspector>,
     conflict_cache: Mutex<Option<(Instant, Vec<ConflictingDriverInfo>)>>,
     loop_wake: Arc<Notify>,
+    needs_sync: AtomicBool,
+    device_locks: Mutex<HashMap<HidMatcherKey, Weak<AsyncMutex<()>>>>,
 }
 
 impl CoreRuntime {
@@ -109,7 +112,10 @@ impl CoreRuntime {
                         ),
                     }
                 } else {
-                    tracing::warn!("Failed to load config at {:?}, using default: {e}", config_path);
+                    tracing::warn!(
+                        "Failed to load config at {:?}, using default: {e}",
+                        config_path
+                    );
                 }
                 AppConfig::default()
             }
@@ -131,6 +137,8 @@ impl CoreRuntime {
             system_inspector,
             conflict_cache: Mutex::new(None),
             loop_wake: Arc::new(Notify::new()),
+            needs_sync: AtomicBool::new(false),
+            device_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -143,8 +151,9 @@ impl CoreRuntime {
     }
 
     pub fn sync_wake_monitor(&self) {
-        let need_wake = self.hid_manager.lock().unwrap().has_pending();
-        self.wake_monitor.set_active(need_wake);
+        let manager = self.hid_manager.lock().unwrap();
+        self.wake_monitor
+            .set_active(!self.is_paused() && manager.has_pending());
     }
 
     pub fn get_config(&self) -> AppConfig {
@@ -183,16 +192,18 @@ impl CoreRuntime {
         Ok((candidate, ret))
     }
 
-    pub fn update_config(&self, new_cfg: AppConfig) -> Result<(), String> {
-        self.mutate_config(|cfg| {
-            *cfg = new_cfg;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+        if self.paused.swap(paused, Ordering::SeqCst) == paused {
+            return;
+        }
+        if paused {
+            self.sync_wake_monitor();
+            self.notify_loop_wake();
+        } else {
+            // 暂停期间设备可能重连或重置，恢复时重新应用当前配置。
+            self.hid_manager.lock().unwrap().invalidate_actual_states();
+            self.request_sync();
+        }
         tracing::info!("Auto-switching paused state changed -> {paused}");
     }
 
@@ -215,7 +226,7 @@ impl CoreRuntime {
         }
         cfg.rules
             .iter()
-            .find(|r| r.id == locked_id)
+            .find(|r| r.id == locked_id && !r.bindings.is_empty())
             .map(|r| SwitchTarget {
                 rule_id: Some(r.id.clone()),
                 rule_name: r.name.clone(),
@@ -224,113 +235,39 @@ impl CoreRuntime {
             })
     }
 
-    /// Re-sync runtime state after any config/device/rule mutation.
-    /// If not paused, immediately re-evaluates and dispatches for the active/foreground app.
-    /// If paused, cleans up `active_target` if it points to a deleted rule.
-    pub fn sync_after_config_mutation(&self) {
-        if !self.is_paused() {
-            self.resync_active_or_foreground(false);
-            return;
-        }
+    // 配置变更、锁定和恢复都交给拥有防抖计时器的后台循环处理。
+    fn request_sync(&self) {
+        self.needs_sync.store(true, Ordering::SeqCst);
+        self.notify_loop_wake();
+    }
 
+    pub fn sync_after_config_mutation(&self) {
         let cfg = self.get_config();
-        let mut active = self.active_target.lock().unwrap();
-        let points_to_deleted_rule = active
-            .as_ref()
-            .and_then(|t| t.rule_id.as_deref())
-            .map(|rid| !cfg.rules.iter().any(|r| r.id == rid))
-            .unwrap_or(false);
-        if points_to_deleted_rule {
-            let recomputed = self
-                .current_app
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|app| match_rule(&cfg, app));
-            *active = recomputed;
+        let mut locked = self.locked_rule_id.lock().unwrap();
+        if locked
+            .as_deref()
+            .is_some_and(|id| self.resolve_locked_target(&cfg, id).is_none())
+        {
+            *locked = None;
+        }
+        drop(locked);
+        if self.is_paused() {
+            *self.active_target.lock().unwrap() = None;
+            self.hid_manager.lock().unwrap().retain_pending_for(&[]);
+        } else {
+            self.request_sync();
         }
     }
 
     pub fn set_locked_rule(&self, rule_id: Option<String>) -> Result<(), String> {
-        let cfg = self.get_config();
-        match rule_id {
-            Some(id) => {
-                let target = self
-                    .resolve_locked_target(&cfg, &id)
-                    .ok_or_else(|| format!("未找到要锁定的规则 '{id}'"))?;
-                *self.locked_rule_id.lock().unwrap() = Some(id.clone());
-                tracing::info!("Profile locked to '{}' ({id})", target.rule_name);
-                let synthetic_app = ForegroundApp {
-                    pid: 0,
-                    process_name: "配置锁定".into(),
-                    exe_path: String::new(),
-                    window_title: None,
-                    timestamp_ms: now_epoch_ms(),
-                    is_transient: false,
-                };
-                self.execute_target(&synthetic_app, &target, Instant::now(), false);
-            }
-            None => {
-                *self.locked_rule_id.lock().unwrap() = None;
-                tracing::info!("Profile lock released; resuming automatic switching.");
-                if !self.is_paused() {
-                    self.resync_active_or_foreground(false);
-                }
-            }
+        if let Some(id) = rule_id.as_deref() {
+            self.resolve_locked_target(&self.get_config(), id)
+                .ok_or_else(|| format!("找不到可锁定的规则「{id}」"))?;
         }
+        tracing::info!("Profile lock changed: {rule_id:?}");
+        *self.locked_rule_id.lock().unwrap() = rule_id;
+        self.request_sync();
         Ok(())
-    }
-
-    pub fn resync_active_or_foreground(&self, force: bool) {
-        let cfg = self.get_config();
-        let started_at = Instant::now();
-        if let Some(target) = self
-            .get_locked_rule_id()
-            .and_then(|locked_id| self.resolve_locked_target(&cfg, &locked_id))
-        {
-            let app = ForegroundApp {
-                pid: 0,
-                process_name: if force {
-                    "系统恢复(锁定)".into()
-                } else {
-                    "配置锁定".into()
-                },
-                exe_path: String::new(),
-                window_title: None,
-                timestamp_ms: now_epoch_ms(),
-                is_transient: false,
-            };
-            self.execute_target(&app, &target, started_at, force);
-            return;
-        }
-
-        let fg = self
-            .foreground_watcher
-            .query_current_foreground()
-            .filter(|a| !a.is_transient && !DebounceStateMachine::is_ignored(&cfg, &a.process_name))
-            .or_else(|| self.current_app.lock().unwrap().clone());
-
-        if let Some(app) = fg {
-            *self.current_app.lock().unwrap() = Some(app.clone());
-            let target = match_rule(&cfg, &app);
-            self.execute_target(&app, &target, started_at, force);
-        } else if force {
-            let fallback_app = ForegroundApp {
-                pid: 0,
-                process_name: "系统恢复".into(),
-                exe_path: String::new(),
-                window_title: None,
-                timestamp_ms: now_epoch_ms(),
-                is_transient: false,
-            };
-            let target = SwitchTarget {
-                rule_id: None,
-                rule_name: "默认配置".to_string(),
-                is_default: true,
-                bindings: cfg.default_bindings.clone(),
-            };
-            self.execute_target(&fallback_app, &target, started_at, true);
-        }
     }
 
     fn get_cached_conflicting_drivers(&self, watch_list: &[String]) -> Vec<ConflictingDriverInfo> {
@@ -377,206 +314,274 @@ impl CoreRuntime {
         }
     }
 
-    /// Dispatch a single device action without holding `hid_manager` or `logs` locks across HID I/O,
-    /// then synchronize `wake_monitor` to reflect whether any pending actions remain.
-    pub fn dispatch_single_action(
+    // 原始测试也按接口排队。多个连接方式统一排序加锁，避免同时写同一设备或相互等待。
+    async fn lock_interfaces(
         &self,
-        dev: &crate::config::DeviceConfig,
+        matchers: &[HidMatcher],
+        wake: bool,
+    ) -> Option<Vec<OwnedMutexGuard<()>>> {
+        let mut keys: Vec<_> = matchers.iter().filter_map(|m| m.key().ok()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut guards = Vec::with_capacity(keys.len());
+        for key in keys {
+            let lock = {
+                let mut locks = self.device_locks.lock().unwrap();
+                locks.retain(|_, lock| lock.strong_count() > 0);
+                locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                    let lock = Arc::new(AsyncMutex::new(()));
+                    locks.insert(key, Arc::downgrade(&lock));
+                    lock
+                })
+            };
+            // 已有发送在进行时跳过本次鼠标唤醒，防止补发任务不断积压。
+            guards.push(if wake {
+                lock.try_lock_owned().ok()?
+            } else {
+                lock.lock_owned().await
+            });
+        }
+        Some(guards)
+    }
+
+    async fn send_packets(
+        &self,
+        matchers: Vec<HidMatcher>,
+        packets: Vec<HidPacket>,
+    ) -> Result<crate::hid::HidSendStats, HidError> {
+        let executor = Arc::clone(&self.hid_executor);
+        tokio::task::spawn_blocking(move || executor.send_packets(&matchers, &packets))
+            .await
+            .map_err(|e| HidError::Io(e.to_string()))?
+    }
+
+    // 单次试发不改变目标和补发队列。即使中途出错，设备也可能已经收到部分报文。
+    pub async fn test_packets(
+        &self,
+        matchers: Vec<HidMatcher>,
+        packets: Vec<HidPacket>,
+    ) -> Result<crate::hid::HidSendStats, HidError> {
+        let _guards = self.lock_interfaces(&matchers, false).await;
+        let keys: Vec<_> = matchers.iter().filter_map(|m| m.key().ok()).collect();
+        let result = self.send_packets(matchers, packets).await;
+        let cfg = self.config.lock().unwrap();
+        let mut mgr = self.hid_manager.lock().unwrap();
+        for dev in &cfg.devices {
+            if dev
+                .matchers
+                .iter()
+                .any(|m| m.key().is_ok_and(|key| keys.contains(&key)))
+            {
+                mgr.invalidate_device_actual(&dev.device_id);
+            }
+        }
+        result
+    }
+
+    pub async fn dispatch_single_action(
+        &self,
+        dev: &DeviceConfig,
         action_id: &str,
         force: bool,
-    ) -> DispatchOutcome {
+        wake: bool,
+    ) -> Option<DispatchOutcome> {
+        let _guards = self.lock_interfaces(&dev.matchers, wake).await?;
+        let is_current = |target: &Option<SwitchTarget>, cfg: &AppConfig| {
+            !self.needs_sync.load(Ordering::SeqCst)
+                && (!self.is_paused() || (!wake && self.get_locked_rule_id().is_some()))
+                && target.as_ref().is_some_and(|t| {
+                    t.bindings
+                        .iter()
+                        .any(|b| b.device_id == dev.device_id && b.action_id == action_id)
+                })
+                && cfg.devices.contains(dev)
+        };
         let prepared = {
+            let cfg = self.config.lock().unwrap();
+            let active = self.active_target.lock().unwrap();
             let mut mgr = self.hid_manager.lock().unwrap();
+            if !is_current(&active, &cfg) || (wake && !mgr.is_pending(&dev.device_id, action_id)) {
+                return None;
+            }
             mgr.prepare_action(dev, action_id, force)
         };
         let outcome = match prepared {
             PrepareDispatch::Immediate(outcome) => outcome,
             PrepareDispatch::Execute { matchers, packets } => {
-                let res = self.hid_executor.send_packets(&matchers, &packets);
+                let result = self.send_packets(matchers, packets).await;
+                let cfg = self.config.lock().unwrap();
+                let active = self.active_target.lock().unwrap();
                 let mut mgr = self.hid_manager.lock().unwrap();
-                mgr.commit_action(&dev.device_id, action_id, res)
+                // 等待硬件时可能已换挡或删除设备，旧结果不能覆盖新的目标及补发队列。
+                if !is_current(&active, &cfg) {
+                    mgr.invalidate_device_actual(&dev.device_id);
+                    return None;
+                }
+                mgr.commit_action(&dev.device_id, action_id, result)
             }
         };
         self.sync_wake_monitor();
-        outcome
+        Some(outcome)
     }
 
-    pub fn execute_target(
-        &self,
-        app: &ForegroundApp,
-        target: &SwitchTarget,
-        started_at: Instant,
+    fn queue_action(
+        self: &Arc<Self>,
+        handle: &AppHandle,
+        binding: RuleBinding,
+        process: String,
+        rule: String,
         force: bool,
+        wake: bool,
     ) {
-        *self.active_target.lock().unwrap() = Some(target.clone());
-        let cfg = self.get_config();
-
-        for binding in &target.bindings {
-            let Some(dev) = cfg
-                .devices
-                .iter()
-                .find(|d| d.device_id == binding.device_id)
+        let Some(dev) = self
+            .config
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .find(|d| d.device_id == binding.device_id)
+            .cloned()
+        else {
+            tracing::warn!("Missing device: {}", binding.device_id);
+            return;
+        };
+        let rt = Arc::clone(self);
+        let handle = handle.clone();
+        let started = Instant::now();
+        tauri::async_runtime::spawn(async move {
+            let Some(outcome) = rt
+                .dispatch_single_action(&dev, &binding.action_id, force, wake)
+                .await
             else {
-                tracing::warn!(
-                    "Rule '{}' references missing device '{}'",
-                    target.rule_name,
-                    binding.device_id
-                );
-                continue;
+                return;
             };
-
-            let outcome = self.dispatch_single_action(dev, &binding.action_id, force);
-            let latency_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+            let latency_ms = (started.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
             let (status, detail) = match outcome {
                 DispatchOutcome::Applied {
                     transport,
                     packets_sent,
-                } => {
-                    tracing::info!(
-                        "Switch applied: app={} rule={} device={} action={} transport={} packets={} force={} latency={:.2}ms",
-                        app.process_name,
-                        target.rule_name,
-                        binding.device_id,
-                        binding.action_id,
-                        transport,
-                        packets_sent,
-                        force,
-                        latency_ms
-                    );
-                    (
-                        SwitchStatus::Applied,
-                        Some(format!("{transport} · {packets_sent} 包")),
-                    )
-                }
+                } => (
+                    if wake {
+                        SwitchStatus::WakeRetried
+                    } else {
+                        SwitchStatus::Applied
+                    },
+                    format!("{transport} · {packets_sent} 包"),
+                ),
                 DispatchOutcome::SkippedIdempotent => (
                     SwitchStatus::SkippedIdempotent,
-                    Some("状态一致，跳过重复发送".into()),
+                    "状态一致，跳过重复发送".into(),
                 ),
                 DispatchOutcome::DeferredPending { reason } => {
-                    tracing::warn!(
-                        "Switch deferred (pending wake): device={} action={} reason={}",
-                        binding.device_id,
-                        binding.action_id,
-                        reason
-                    );
+                    if wake {
+                        return;
+                    }
                     (
                         SwitchStatus::PendingSleep,
-                        Some(format!("设备未就绪，已挂起等待唤醒：{reason}")),
+                        format!("设备未就绪，已挂起等待唤醒：{reason}"),
                     )
                 }
-                DispatchOutcome::Failed { reason } => {
-                    tracing::error!(
-                        "Switch failed permanently (invalid config): device={} action={} reason={}",
-                        binding.device_id,
-                        binding.action_id,
-                        reason
-                    );
-                    (
-                        SwitchStatus::Failed,
-                        Some(format!("配置无效，已跳过重试：{reason}")),
-                    )
-                }
-                DispatchOutcome::ActionMissing => {
-                    tracing::warn!(
-                        "Action '{}' missing on device '{}'",
-                        binding.action_id,
-                        binding.device_id
-                    );
-                    (
-                        SwitchStatus::Failed,
-                        Some(format!("动作 '{}' 不存在", binding.action_id)),
-                    )
-                }
+                DispatchOutcome::Failed { reason } => (SwitchStatus::Failed, reason),
+                DispatchOutcome::ActionMissing => (SwitchStatus::Failed, "动作不存在".into()),
             };
-
-            self.logs.lock().unwrap().push(
+            match status {
+                SwitchStatus::Failed => tracing::error!(device = %binding.device_id,
+                    action = %binding.action_id, detail, "Profile switch failed"),
+                SwitchStatus::PendingSleep => tracing::warn!(device = %binding.device_id,
+                    action = %binding.action_id, detail, "Waiting for device"),
+                SwitchStatus::SkippedIdempotent => {}
+                _ => tracing::info!(?status, process, rule, device = %binding.device_id,
+                    action = %binding.action_id, latency_ms, detail, "Profile switch"),
+            }
+            rt.logs.lock().unwrap().push(
                 formatted_time(),
-                app.process_name.clone(),
-                target.rule_name.clone(),
-                binding.device_id.clone(),
-                binding.action_id.clone(),
+                process,
+                rule,
+                binding.device_id,
+                binding.action_id,
                 status,
-                (latency_ms * 100.0).round() / 100.0,
-                detail,
+                latency_ms,
+                Some(detail),
             );
-        }
+            let _ = handle.emit("runtime-updated", ());
+        });
+    }
 
+    fn activate_target(&self, target: &SwitchTarget) {
+        let mut active = self.active_target.lock().unwrap();
+        self.hid_manager
+            .lock()
+            .unwrap()
+            .retain_pending_for(&target.bindings);
+        *active = Some(target.clone());
+        drop(active);
         self.sync_wake_monitor();
     }
 
-    pub fn handle_wake_signal(&self, signal: WakeSignal) {
-        if signal == WakeSignal::SessionResumed {
-            tracing::info!(
-                "Session unlocked or resumed from sleep; invalidating cached device states and re-applying profile."
+    fn execute_target(
+        self: &Arc<Self>,
+        handle: &AppHandle,
+        process: &str,
+        target: SwitchTarget,
+        force: bool,
+    ) {
+        self.activate_target(&target);
+        for binding in target.bindings {
+            self.queue_action(
+                handle,
+                binding,
+                process.into(),
+                target.rule_name.clone(),
+                force,
+                false,
             );
-            self.hid_manager.lock().unwrap().invalidate_actual_states();
-            self.resync_active_or_foreground(true);
+        }
+    }
+
+    fn resync_active_or_foreground(self: &Arc<Self>, handle: &AppHandle, force: bool) {
+        let cfg = self.get_config();
+        if let Some(target) = self
+            .get_locked_rule_id()
+            .and_then(|id| self.resolve_locked_target(&cfg, &id))
+        {
+            self.execute_target(handle, "配置锁定", target, force);
             return;
         }
-
-        let cfg = self.get_config();
-        let now_ms = now_epoch_ms();
-        let started_at = Instant::now();
-        let work = {
-            let mut mgr = self.hid_manager.lock().unwrap();
-            mgr.collect_due_pending(&cfg.devices, now_ms, WAKE_RETRY_MIN_INTERVAL_MS)
-        };
-
-        let mut outcomes = Vec::with_capacity(work.len());
-        for (dev, action_id) in work {
-            let outcome = self.dispatch_single_action(&dev, &action_id, true);
-            outcomes.push((dev.device_id, action_id, outcome));
+        if self.is_paused() {
+            return;
         }
-
-        if !outcomes.is_empty() {
-            let trigger_label = match signal {
-                WakeSignal::MouseInput => "鼠标唤醒",
-                WakeSignal::DeviceChange => "设备重连",
-                WakeSignal::SessionResumed => "系统唤醒",
-            };
-            let latency_ms = (started_at.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-            let mut logs = self.logs.lock().unwrap();
-            for (device_id, action_id, outcome) in outcomes {
-                match outcome {
-                    DispatchOutcome::Applied { transport, .. } => {
-                        tracing::info!(
-                            "Wake retry succeeded: trigger={trigger_label} device={device_id} action={action_id} transport={transport} latency={latency_ms:.2}ms"
-                        );
-                        logs.push(
-                            formatted_time(),
-                            trigger_label.into(),
-                            "休眠补切".into(),
-                            device_id,
-                            action_id,
-                            SwitchStatus::WakeRetried,
-                            latency_ms,
-                            Some(format!("补切成功 ({transport})")),
-                        );
-                    }
-                    DispatchOutcome::Failed { reason } => {
-                        tracing::error!(
-                            "Wake retry failed permanently: device={device_id} action={action_id} reason={reason}"
-                        );
-                        logs.push(
-                            formatted_time(),
-                            trigger_label.into(),
-                            "休眠补切".into(),
-                            device_id,
-                            action_id,
-                            SwitchStatus::Failed,
-                            latency_ms,
-                            Some(format!("配置无效：{reason}")),
-                        );
-                    }
-                    DispatchOutcome::DeferredPending { reason } => {
-                        tracing::debug!("Wake retry still pending for {device_id}: {reason}");
-                    }
-                    _ => {}
+        let usable = |app: &ForegroundApp| {
+            !app.is_transient && !DebounceStateMachine::is_ignored(&cfg, &app.process_name)
+        };
+        let fg = self
+            .foreground_watcher
+            .query_current_foreground()
+            .filter(usable)
+            .or_else(|| self.current_app.lock().unwrap().clone().filter(usable));
+        if let Some(app) = fg {
+            *self.current_app.lock().unwrap() = Some(app.clone());
+            self.execute_target(handle, &app.process_name, match_rule(&cfg, &app), force);
+        } else {
+            // 前台仅有系统浮层时，按最新配置恢复上次有效目标，避免重放已删除的绑定。
+            let previous = self.active_target.lock().unwrap().clone();
+            let target = previous.as_ref().and_then(|old| {
+                let id = old.rule_id.as_deref().unwrap_or(LOCK_DEFAULT_RULE_ID);
+                self.resolve_locked_target(&cfg, id).filter(|target| {
+                    target.is_default || cfg.rules.iter().any(|r| r.id == id && r.enabled)
+                })
+            });
+            if let Some(target) = target {
+                self.execute_target(handle, "配置同步", target, force);
+            } else if force && previous.is_none() {
+                if let Some(default) = self.resolve_locked_target(&cfg, LOCK_DEFAULT_RULE_ID) {
+                    self.execute_target(handle, "系统恢复", default, true);
                 }
+            } else {
+                *self.active_target.lock().unwrap() = None;
+                self.hid_manager.lock().unwrap().retain_pending_for(&[]);
+                self.sync_wake_monitor();
             }
         }
-
-        self.sync_wake_monitor();
     }
 
     pub fn start_background_loop(self: &Arc<Self>, app_handle: AppHandle) {
@@ -601,6 +606,12 @@ impl CoreRuntime {
             let mut verify_deadline_ms: Option<u64> = None;
 
             loop {
+                if rt.needs_sync.swap(false, Ordering::SeqCst) {
+                    debounce.clear_pending();
+                    verify_deadline_ms = None;
+                    rt.resync_active_or_foreground(&app_handle, false);
+                    let _ = app_handle.emit("runtime-updated", ());
+                }
                 let next_sleep_ms = {
                     let now = now_epoch_ms();
                     let mut earliest: Option<u64> = None;
@@ -630,8 +641,7 @@ impl CoreRuntime {
                 let timer_fut = async {
                     match next_sleep_ms {
                         Some(ms) => {
-                            let target =
-                                tokio::time::Instant::now() + Duration::from_millis(ms);
+                            let target = tokio::time::Instant::now() + Duration::from_millis(ms);
                             tokio::time::sleep_until(target).await;
                         }
                         None => std::future::pending::<()>().await,
@@ -640,7 +650,6 @@ impl CoreRuntime {
 
                 tokio::select! {
                     Some(app) = fg_rx.recv() => {
-                        let started = Instant::now();
                         let cfg = rt.get_config();
                         if !app.is_transient
                             && !DebounceStateMachine::is_ignored(&cfg, &app.process_name)
@@ -656,10 +665,11 @@ impl CoreRuntime {
                         let now = now_epoch_ms();
                         match debounce.on_foreground_event(app, &cfg, now) {
                             EngineDecision::IgnoreTransient { process_name } => {
+                                verify_deadline_ms = None;
                                 tracing::debug!("Ignored transient/system foreground: {process_name}");
                             }
                             EngineDecision::ApplyImmediately { app, target } => {
-                                rt.execute_target(&app, &target, started, false);
+                                rt.execute_target(&app_handle, &app.process_name, target, false);
                                 verify_deadline_ms = Some(now.saturating_add(VERIFY_WATCHDOG_DELAY_MS));
                             }
                             EngineDecision::ScheduleFallback { deadline_ms, app, .. } => {
@@ -670,8 +680,24 @@ impl CoreRuntime {
                         let _ = app_handle.emit("runtime-updated", ());
                     }
                     Some(sig) = wake_rx.recv() => {
-                        if !rt.is_paused() {
-                            rt.handle_wake_signal(sig);
+                        if rt.is_paused() || rt.needs_sync.load(Ordering::SeqCst) { continue; }
+                        if sig == WakeSignal::MouseInput {
+                            if debounce.next_deadline_ms().is_some() { continue; }
+                            let work = {
+                                let cfg = rt.config.lock().unwrap();
+                                rt.hid_manager.lock().unwrap().collect_due_pending(
+                                    &cfg.devices, now_epoch_ms(), WAKE_RETRY_MIN_INTERVAL_MS)
+                            };
+                            for (dev, action_id) in work {
+                                let binding = RuleBinding { device_id: dev.device_id, action_id };
+                                rt.queue_action(&app_handle, binding, "鼠标唤醒".into(), "休眠补切".into(), true, true);
+                            }
+                        } else {
+                            // 接收器插拔、解锁和系统唤醒都可能让硬件回到出厂挡位。
+                            rt.hid_manager.lock().unwrap().invalidate_actual_states();
+                            if debounce.next_deadline_ms().is_none() {
+                                rt.resync_active_or_foreground(&app_handle, true);
+                            }
                             let _ = app_handle.emit("runtime-updated", ());
                         }
                     }
@@ -679,13 +705,13 @@ impl CoreRuntime {
                         // Wake up immediately to recompute sleep deadlines (e.g. sniffer recording started).
                     }
                     _ = timer_fut => {
+                        if rt.needs_sync.load(Ordering::SeqCst) { continue; }
                         let now = now_epoch_ms();
                         if !rt.is_paused() && rt.get_locked_rule_id().is_none() {
                             if let Some(EngineDecision::ApplyImmediately { app, target }) =
                                 debounce.poll_due_fallback(now)
                             {
-                                let started = Instant::now();
-                                rt.execute_target(&app, &target, started, false);
+                                rt.execute_target(&app_handle, &app.process_name, target, false);
                                 let _ = app_handle.emit("runtime-updated", ());
                             }
 
@@ -718,8 +744,7 @@ impl CoreRuntime {
                                             expected_target.rule_name
                                         );
                                         *rt.current_app.lock().unwrap() = Some(real_app.clone());
-                                        let started = Instant::now();
-                                        rt.execute_target(&real_app, &expected_target, started, false);
+                                        rt.execute_target(&app_handle, &real_app.process_name, expected_target, false);
                                         let _ = app_handle.emit("runtime-updated", ());
                                     }
                                 }
@@ -774,8 +799,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn manual_test_dispatch_and_reset_sync_wake_monitor() {
+    #[tokio::test]
+    async fn manual_test_dispatch_and_reset_sync_wake_monitor() {
         let hid = Arc::new(MockHidExecutor::new(false));
         let wake = Arc::new(MockWakeMonitor::new());
         let rt = CoreRuntime::new(
@@ -791,14 +816,6 @@ mod tests {
             cfg.devices = vec![dev.clone()];
         }
 
-        let app = ForegroundApp {
-            pid: 100,
-            process_name: "game.exe".into(),
-            exe_path: r"C:\Games\game.exe".into(),
-            window_title: Some("Game".into()),
-            timestamp_ms: 1_000,
-            is_transient: false,
-        };
         let target = SwitchTarget {
             rule_id: Some("r1".into()),
             rule_name: "FPS Rule".into(),
@@ -809,28 +826,70 @@ mod tests {
             }],
         };
 
+        // 离线手动测试不进入补发队列。
+        let result = rt
+            .test_packets(dev.matchers.clone(), dev.actions["fps"].clone())
+            .await;
+        assert!(result.is_err());
+        assert!(!rt.hid_manager.lock().unwrap().has_pending());
+        assert!(!wake.is_active());
+
         // Offline switch defers action and activates wake monitor.
-        rt.execute_target(&app, &target, Instant::now(), false);
+        rt.activate_target(&target);
+        rt.dispatch_single_action(&dev, "fps", false, false)
+            .await
+            .unwrap();
         assert!(rt.hid_manager.lock().unwrap().has_pending());
         assert!(wake.is_active());
 
-        // Device comes online; manual test dispatch succeeds and synchronously clears wake monitor.
+        // Device comes online; retrying the active action clears the wake monitor.
         hid.set_online(true);
-        let outcome = rt.dispatch_single_action(&dev, "fps", true);
+        let outcome = rt
+            .dispatch_single_action(&dev, "fps", true, true)
+            .await
+            .unwrap();
         assert!(matches!(outcome, DispatchOutcome::Applied { .. }));
         assert!(!rt.hid_manager.lock().unwrap().has_pending());
         assert!(!wake.is_active());
 
         // Trigger pending again, then reset device state + sync_wake_monitor() clears it.
         hid.set_online(false);
-        let deferred = rt.dispatch_single_action(&dev, "fps", true);
+        let deferred = rt
+            .dispatch_single_action(&dev, "fps", true, false)
+            .await
+            .unwrap();
         assert!(matches!(deferred, DispatchOutcome::DeferredPending { .. }));
         assert!(rt.hid_manager.lock().unwrap().has_pending());
         assert!(wake.is_active());
 
-        rt.hid_manager.lock().unwrap().reset_device_state(&dev.device_id);
+        rt.hid_manager
+            .lock()
+            .unwrap()
+            .reset_device_state(&dev.device_id);
         rt.sync_wake_monitor();
         assert!(!rt.hid_manager.lock().unwrap().has_pending());
         assert!(!wake.is_active());
+
+        // 切离游戏后，即使设备恢复在线也要丢弃之前排队的动作。
+        rt.dispatch_single_action(&dev, "fps", true, false)
+            .await
+            .unwrap();
+        hid.set_online(true);
+        let busy = rt.lock_interfaces(&dev.matchers, false).await.unwrap();
+        let (queued, ()) = tokio::join!(
+            biased;
+            rt.dispatch_single_action(&dev, "fps", true, false),
+            async {
+                rt.activate_target(&SwitchTarget { bindings: Vec::new(), ..target });
+                drop(busy);
+            }
+        );
+        assert!(queued.is_none());
+        assert!(!wake.is_active());
+        assert!(rt
+            .dispatch_single_action(&dev, "fps", true, true)
+            .await
+            .is_none());
+        assert_eq!(hid.sent_count(), 1);
     }
 }

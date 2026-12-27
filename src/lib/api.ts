@@ -51,6 +51,8 @@ export const api = {
 
   testDeviceAction: (deviceId: string, actionId: string) =>
     invoke<string>('test_device_action', { deviceId, actionId }),
+  retryDeviceAction: (deviceId: string, actionId: string) =>
+    invoke<string>('retry_device_action', { deviceId, actionId }),
   testRawPackets: (params: {
     vid: string;
     pid: string;
@@ -66,8 +68,8 @@ export const api = {
     invoke<SnifferStatusSnapshot>('sniffer_start_recording', { isVerificationPass }),
   snifferReset: () => invoke<SnifferStatusSnapshot>('sniffer_reset'),
   snifferGetStatus: () => invoke<SnifferStatusSnapshot>('sniffer_get_status'),
-  snifferSelectRecentPacket: (index: number) =>
-    invoke<SnifferStatusSnapshot>('sniffer_select_recent_packet', { index }),
+  snifferSelectRecentPacket: (id: number) =>
+    invoke<SnifferStatusSnapshot>('sniffer_select_recent_packet', { id }),
 
   onRuntimeUpdated: (cb: () => void): Promise<UnlistenFn> => listen('runtime-updated', cb),
   onSnifferUpdated: (cb: () => void): Promise<UnlistenFn> => listen('sniffer-updated', cb),

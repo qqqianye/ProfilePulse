@@ -15,12 +15,16 @@ export const ProcessPickerModal: React.FC<ProcessPickerModalProps> = ({
   const [apps, setApps] = useState<RunningAppInfo[]>([]);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
+    setError(null);
     try {
       const list = await api.listRunningApps();
       setApps(list);
+    } catch (e) {
+      setError(`无法获取窗口列表：${String(e)}`);
     } finally {
       setLoading(false);
     }
@@ -48,6 +52,7 @@ export const ProcessPickerModal: React.FC<ProcessPickerModalProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               onClick={load}
+              disabled={loading}
               className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
               title="刷新列表"
             >
@@ -75,14 +80,18 @@ export const ProcessPickerModal: React.FC<ProcessPickerModalProps> = ({
         </div>
 
         <div className="flex-1 divide-y divide-slate-100 overflow-y-auto">
-          {filtered.length === 0 ? (
+          {error ? (
+            <div role="alert" className="p-8 text-center text-xs text-rose-700">
+              {error}。请刷新重试。
+            </div>
+          ) : filtered.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-500">
               {loading ? '正在获取窗口列表…' : '未找到匹配的程序'}
             </div>
           ) : (
             filtered.map((app) => (
               <button
-                key={`${app.pid}-${app.processName}`}
+                key={JSON.stringify([app.exePath, app.windowTitle])}
                 onClick={() => onSelect(app)}
                 className="flex w-full items-center justify-between px-4 py-3 text-left hover:bg-slate-50"
               >

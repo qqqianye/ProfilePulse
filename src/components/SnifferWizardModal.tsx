@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import type { DeviceConfig, SnifferStatusSnapshot } from '../types';
+import type { DeviceConfig, HidMatcher, RecordedSequence, SnifferStatusSnapshot } from '../types';
 
 interface SnifferWizardModalProps {
   devices: DeviceConfig[];
@@ -57,6 +57,23 @@ const INITIAL_STATUS: SnifferStatusSnapshot = {
   verifyDiff: null,
 };
 
+function hidNumber(input: string): number {
+  const value = input.trim();
+  // 与配置解析一致，纯数字按十进制读，0x 前缀和带字母的值按十六进制读。
+  if (/^\+?\d+$/.test(value)) return Number(value);
+  const hex = value.replace(/^0x/i, '').replace(/^\+/, '');
+  return /^[0-9a-f]+$/i.test(hex) ? Number(`0x${hex}`) : NaN;
+}
+
+function matchesRecording(matcher: HidMatcher, result: RecordedSequence): boolean {
+  return (
+    hidNumber(matcher.vid) === hidNumber(result.vendorId) &&
+    hidNumber(matcher.pid) === hidNumber(result.productId) &&
+    hidNumber(matcher.usagePage) === hidNumber(result.usagePage) &&
+    hidNumber(matcher.usage) === hidNumber(result.usage)
+  );
+}
+
 export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
   devices,
   onClose,
@@ -67,12 +84,34 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
   const [url, setUrl] = useState(() => loadRecentUrls()[0] ?? '');
   const [browserOpen, setBrowserOpen] = useState(false);
   const [status, setStatus] = useState<SnifferStatusSnapshot>(INITIAL_STATUS);
-  const [targetDeviceId, setTargetDeviceId] = useState<string>(devices[0]?.deviceId ?? '__new__');
-  const [newDeviceName, setNewDeviceName] = useState('');
+  const [manualDeviceId, setManualDeviceId] = useState<string | null>(null);
+  const [newDeviceNameInput, setNewDeviceNameInput] = useState<string | null>(null);
   const [transportLabel, setTransportLabel] = useState('2.4g');
-  const [actionName, setActionName] = useState('profile_1');
+  const [actionNameInput, setActionNameInput] = useState<string | null>(null);
+  const [confirmedOverwrite, setConfirmedOverwrite] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const result = status.result;
+  const matchedDevice =
+    result && devices.find((device) => device.matchers.some((m) => matchesRecording(m, result)));
+  const targetDeviceId = manualDeviceId ?? matchedDevice?.deviceId ?? '';
+  const targetDevice = devices.find((d) => d.deviceId === targetDeviceId);
+  const newDeviceName = newDeviceNameInput ?? (result?.productName || '外设设备');
+  let profileNumber = 1;
+  while (
+    targetDevice &&
+    Object.prototype.hasOwnProperty.call(targetDevice.actions, `profile_${profileNumber}`)
+  ) {
+    profileNumber += 1;
+  }
+  const actionName = actionNameInput ?? `profile_${profileNumber}`;
+  const cleanAction = actionName.trim();
+  const overwriteKey =
+    targetDevice && Object.prototype.hasOwnProperty.call(targetDevice.actions, cleanAction)
+      ? JSON.stringify([targetDeviceId, cleanAction])
+      : null;
+  const needsOverwriteConfirmation = overwriteKey !== null && overwriteKey !== confirmedOverwrite;
 
   const handleCloseModal = () => {
     api.closeSnifferBrowser().catch(() => {});
@@ -146,12 +185,6 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    if (status.result && !newDeviceName) {
-      setNewDeviceName(status.result.productName || '外设设备');
-    }
-  }, [status.result, newDeviceName]);
-
   const handleOpenBrowser = async () => {
     const trimmed = url.trim();
     if (!trimmed) {
@@ -182,15 +215,17 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
   const handleStartRecord = async (isVerify: boolean) => {
     try {
       const snap = await api.snifferStartRecording(isVerify);
+      setConfirmedOverwrite(null);
       setStatus(snap);
     } catch (e) {
       onToast(String(e), true);
     }
   };
 
-  const handleSelectRawPacket = async (index: number) => {
+  const handleSelectRawPacket = async (id: number) => {
     try {
-      const snap = await api.snifferSelectRecentPacket(index);
+      const snap = await api.snifferSelectRecentPacket(id);
+      setConfirmedOverwrite(null);
       setStatus(snap);
       onToast('已选用该报文');
     } catch (e) {
@@ -223,50 +258,47 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
   };
 
   const handleSaveAction = async () => {
-    if (!status.result) return;
-    const cleanAction = actionName.trim();
+    if (!result || needsOverwriteConfirmation) return;
     if (!cleanAction) {
       onToast('请输入动作名称', true);
       return;
     }
     setSaving(true);
     try {
-      const seq = status.result;
       const newMatcher = {
         transport: transportLabel.trim() || '2.4g',
-        vid: seq.vendorId,
-        pid: seq.productId,
-        usagePage: seq.usagePage,
-        usage: seq.usage,
+        vid: result.vendorId,
+        pid: result.productId,
+        usagePage: result.usagePage,
+        usage: result.usage,
       };
 
       let updated: DeviceConfig;
-      if (targetDeviceId === '__new__') {
-        const name = newDeviceName.trim() || seq.productName || '外设设备';
+      if (!targetDeviceId) {
+        const name = newDeviceName.trim() || result.productName || '外设设备';
         const slug = name
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '_')
           .replace(/^_|_$/g, '');
+        const baseId = `${slug || 'device'}_${Date.now().toString(36)}`;
+        let deviceId = baseId;
+        let suffix = 2;
+        while (devices.some((d) => d.deviceId === deviceId)) {
+          deviceId = `${baseId}_${suffix++}`;
+        }
         updated = {
-          deviceId: `${slug || 'device'}_${Date.now().toString(36).slice(-4)}`,
+          deviceId,
           name,
           matchers: [newMatcher],
-          actions: { [cleanAction]: seq.packets },
+          actions: { [cleanAction]: result.packets },
         };
       } else {
-        const existing = devices.find((d) => d.deviceId === targetDeviceId);
-        if (!existing) throw new Error('未找到目标设备');
-        const hasMatcher = existing.matchers.some(
-          (m) =>
-            m.vid.toLowerCase() === newMatcher.vid.toLowerCase() &&
-            m.pid.toLowerCase() === newMatcher.pid.toLowerCase() &&
-            m.usagePage.toLowerCase() === newMatcher.usagePage.toLowerCase() &&
-            m.usage.toLowerCase() === newMatcher.usage.toLowerCase()
-        );
+        if (!targetDevice) throw new Error('未找到目标设备');
+        const hasMatcher = targetDevice.matchers.some((m) => matchesRecording(m, result));
         updated = {
-          ...existing,
-          matchers: hasMatcher ? existing.matchers : [...existing.matchers, newMatcher],
-          actions: { ...existing.actions, [cleanAction]: seq.packets },
+          ...targetDevice,
+          matchers: hasMatcher ? targetDevice.matchers : [...targetDevice.matchers, newMatcher],
+          actions: { ...targetDevice.actions, [cleanAction]: result.packets },
         };
       }
 
@@ -322,6 +354,8 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
           </div>
           <button
             onClick={handleCloseModal}
+            disabled={saving}
+            aria-label="关闭抓包向导"
             className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
           >
             <X className="h-4 w-4" />
@@ -414,7 +448,7 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
               <button
                 onClick={() => handleStartRecord(false)}
                 disabled={
-                  status.phase === 'samplingBaseline' || status.phase === 'capturingWindow'
+                  saving || status.phase === 'samplingBaseline' || status.phase === 'capturingWindow'
                 }
                 className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-40"
               >
@@ -426,7 +460,7 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                 <button
                   onClick={() => handleStartRecord(true)}
                   disabled={
-                    status.phase === 'samplingBaseline' || status.phase === 'capturingWindow'
+                    saving || status.phase === 'samplingBaseline' || status.phase === 'capturingWindow'
                   }
                   className="flex items-center gap-1.5 rounded-lg bg-white px-3 py-2 text-xs font-medium text-blue-700 ring-1 ring-blue-300 hover:bg-blue-50 disabled:opacity-40"
                 >
@@ -436,7 +470,11 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
               )}
 
               <button
-                onClick={() => api.snifferReset().then(setStatus).catch(() => {})}
+                onClick={() => {
+                  setConfirmedOverwrite(null);
+                  api.snifferReset().then(setStatus).catch(() => {});
+                }}
+                disabled={saving}
                 className="flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-2 text-xs text-slate-600 hover:bg-slate-200"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
@@ -456,9 +494,9 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                   </span>
                 </div>
                 <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
-                  {status.recentPackets.map((pkt, idx) => (
+                  {status.recentPackets.map((pkt) => (
                     <div
-                      key={`${pkt.ts}-${idx}`}
+                      key={pkt.id}
                       className="flex items-center justify-between gap-2 rounded-md border border-slate-200/80 bg-white px-2 py-1 font-mono text-[10px]"
                     >
                       <div className="select-text min-w-0 truncate">
@@ -470,7 +508,8 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                         <span className="text-emerald-700">{pkt.hex}</span>
                       </div>
                       <button
-                        onClick={() => handleSelectRawPacket(idx)}
+                        onClick={() => handleSelectRawPacket(pkt.id)}
+                        disabled={saving}
                         className="shrink-0 rounded bg-blue-50 px-1.5 py-0.5 font-sans text-[10px] font-medium text-blue-700 ring-1 ring-blue-200 hover:bg-blue-100"
                       >
                         选用
@@ -563,19 +602,21 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                 </button>
               </div>
 
-              <div
-                className={`grid gap-2.5 pt-1 ${
-                  targetDeviceId === '__new__' ? 'grid-cols-2' : 'grid-cols-3'
-                }`}
+              <fieldset
+                disabled={saving}
+                className={`grid gap-2.5 pt-1 ${targetDeviceId ? 'grid-cols-3' : 'grid-cols-2'}`}
               >
                 <div>
                   <label className="mb-1 block text-[11px] text-slate-600">保存到设备</label>
                   <select
                     value={targetDeviceId}
-                    onChange={(e) => setTargetDeviceId(e.target.value)}
+                    onChange={(e) => {
+                      setManualDeviceId(e.target.value);
+                      setConfirmedOverwrite(null);
+                    }}
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
                   >
-                    <option value="__new__">+ 创建为新设备</option>
+                    <option value="">+ 创建为新设备</option>
                     {devices.map((d) => (
                       <option key={d.deviceId} value={d.deviceId}>
                         {d.name}
@@ -584,12 +625,12 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                   </select>
                 </div>
 
-                {targetDeviceId === '__new__' && (
+                {!targetDeviceId && (
                   <div>
                     <label className="mb-1 block text-[11px] text-slate-600">设备名称</label>
                     <input
                       value={newDeviceName}
-                      onChange={(e) => setNewDeviceName(e.target.value)}
+                      onChange={(e) => setNewDeviceNameInput(e.target.value)}
                       placeholder="例如：无线鼠标"
                       className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-blue-500"
                     />
@@ -610,12 +651,26 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
                   <label className="mb-1 block text-[11px] text-slate-600">动作名称</label>
                   <input
                     value={actionName}
-                    onChange={(e) => setActionName(e.target.value)}
+                    onChange={(e) => {
+                      setActionNameInput(e.target.value);
+                      setConfirmedOverwrite(null);
+                    }}
                     placeholder="例如：profile_1"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
                   />
                 </div>
-              </div>
+              </fieldset>
+              {overwriteKey && (
+                <label className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                  <input
+                    type="checkbox"
+                    disabled={saving}
+                    checked={confirmedOverwrite === overwriteKey}
+                    onChange={(e) => setConfirmedOverwrite(e.target.checked ? overwriteKey : null)}
+                  />
+                  确认覆盖设备「{targetDevice?.name}」上的动作「{cleanAction}」
+                </label>
+              )}
             </div>
           )}
         </div>
@@ -623,13 +678,14 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
         <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3">
           <button
             onClick={handleCloseModal}
+            disabled={saving}
             className="rounded-lg px-3.5 py-2 text-xs text-slate-600 hover:bg-slate-100"
           >
             关闭
           </button>
           <button
             onClick={handleSaveAction}
-            disabled={!status.result || saving}
+            disabled={!result || saving || needsOverwriteConfirmation}
             className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
           >
             {saving ? '保存中...' : '保存动作'}

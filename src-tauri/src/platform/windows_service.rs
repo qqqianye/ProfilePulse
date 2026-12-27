@@ -2,19 +2,21 @@
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::process::CommandExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, SetTokenInformation,
     TokenLinkedToken, TokenPrimary, TokenSessionId, TOKEN_ALL_ACCESS, TOKEN_LINKED_TOKEN,
 };
+use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -23,19 +25,27 @@ use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
 };
 use windows::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    RegisterServiceCtrlHandlerW, SetServiceStatus, StartServiceCtrlDispatcherW, SC_MANAGER_CONNECT,
-    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+    QueryServiceStatus, RegisterServiceCtrlHandlerW, SetServiceStatus, StartServiceCtrlDispatcherW,
+    StartServiceW, ENUM_SERVICE_TYPE, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_AUTO_START,
+    SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTINUE_PENDING,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR,
+    SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_PAUSED, SERVICE_PAUSE_PENDING,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_START_TYPE, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetExitCodeProcess, OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    CreateProcessAsUserW, GetExitCodeProcess, OpenProcess, WaitForSingleObject,
     CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, STARTUPINFOW,
 };
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+    SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 pub const SERVICE_NAME: &str = "ProfilePulseService";
@@ -43,7 +53,14 @@ pub const SERVICE_DISPLAY_NAME: &str = "ProfilePulse 外设配置服务";
 pub const SERVICE_DESCRIPTION: &str =
     "开机自动启动并在用户登录会话中拉起 ProfilePulse 外设自动切档托盘程序";
 
-const ELEVATED_WAIT_TIMEOUT_MS: u32 = 15_000;
+const ELEVATED_WAIT_TIMEOUT_MS: u32 = 180_000;
+const SERVICE_TRANSITION_TIMEOUT: Duration = Duration::from_secs(15);
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const SERVICE_INSTALL_ACCESS: u32 = SERVICE_QUERY_STATUS
+    | SERVICE_QUERY_CONFIG
+    | SERVICE_CHANGE_CONFIG
+    | SERVICE_START
+    | SERVICE_STOP;
 const MIN_POLL_INTERVAL_SECS: u64 = 3;
 const CRASH_BACKOFF_SECS: u64 = 5;
 
@@ -94,39 +111,47 @@ fn sleep_interruptible(total: Duration) {
     }
 }
 
+struct ServiceHandle(SC_HANDLE);
+
+impl Drop for ServiceHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+fn open_scm(access: u32) -> Result<ServiceHandle, String> {
+    unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }
+        .map(ServiceHandle)
+        .map_err(|e| format!("无法打开 Windows 服务管理器: {e}"))
+}
+
+fn open_service(scm: &ServiceHandle, access: u32) -> windows::core::Result<ServiceHandle> {
+    let name_w = to_wide(SERVICE_NAME);
+    unsafe { OpenServiceW(scm.0, PCWSTR(name_w.as_ptr()), access) }.map(ServiceHandle)
+}
+
+fn read_service_status(service: &ServiceHandle) -> Result<SERVICE_STATUS, String> {
+    let mut status = SERVICE_STATUS::default();
+    unsafe { QueryServiceStatus(service.0, &mut status) }
+        .map_err(|e| format!("无法查询 Windows 服务状态: {e}"))?;
+    Ok(status)
+}
+
 /// Query Windows service installation and runtime state via Win32 SCM API (no admin privileges required).
 pub fn query_service_status() -> String {
-    let name_w = to_wide(SERVICE_NAME);
-    unsafe {
-        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
-            return "unknown".to_string();
-        };
-        let svc = match OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) {
-            Ok(h) => h,
-            Err(err) => {
-                let _ = CloseServiceHandle(scm);
-                if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() {
-                    return "notInstalled".to_string();
-                }
-                return "unknown".to_string();
-            }
-        };
-
-        let mut status = SERVICE_STATUS::default();
-        let query_res = QueryServiceStatus(svc, &mut status);
-        let _ = CloseServiceHandle(svc);
-        let _ = CloseServiceHandle(scm);
-
-        match query_res {
-            Ok(()) => {
-                if status.dwCurrentState == SERVICE_RUNNING {
-                    "running".to_string()
-                } else {
-                    "stopped".to_string()
-                }
-            }
+    let Ok(scm) = open_scm(SC_MANAGER_CONNECT) else {
+        return "unknown".to_string();
+    };
+    match open_service(&scm, SERVICE_QUERY_STATUS) {
+        Ok(service) => match read_service_status(&service) {
+            Ok(status) if status.dwCurrentState == SERVICE_RUNNING => "running".to_string(),
+            Ok(_) => "stopped".to_string(),
             Err(_) => "unknown".to_string(),
+        },
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+            "notInstalled".to_string()
         }
+        Err(_) => "unknown".to_string(),
     }
 }
 
@@ -142,14 +167,13 @@ pub fn request_uninstall_service_elevated() -> Result<(), String> {
 
 fn run_self_elevated(arg: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-    let exe_str = exe.to_string_lossy();
     let verb = to_wide("runas");
-    let file = to_wide(&exe_str);
-    let params = to_wide(arg);
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let params = to_wide(&format!("{arg} --silent-service-operation"));
 
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
@@ -168,18 +192,22 @@ fn run_self_elevated(arg: &str) -> Result<(), String> {
         let wait = WaitForSingleObject(sei.hProcess, ELEVATED_WAIT_TIMEOUT_MS);
         if wait == WAIT_TIMEOUT {
             let _ = CloseHandle(sei.hProcess);
-            return Err("等待管理员权限操作超时（15 秒），请刷新服务状态确认结果".to_string());
+            return Err(format!(
+                "等待管理员操作超时（{} 秒），请刷新服务状态确认结果",
+                ELEVATED_WAIT_TIMEOUT_MS / 1000
+            ));
         }
         if wait != WAIT_OBJECT_0 {
             let _ = CloseHandle(sei.hProcess);
             return Err("等待管理员权限进程结束失败".to_string());
         }
 
-        let mut exit_code = 1u32;
-        let got_code = GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok();
+        let mut exit_code = 0u32;
+        let exit_result = GetExitCodeProcess(sei.hProcess, &mut exit_code);
         let _ = CloseHandle(sei.hProcess);
+        exit_result.map_err(|e| format!("无法获取管理员操作的退出码: {e}"))?;
 
-        if !got_code || exit_code != 0 {
+        if exit_code != 0 {
             return Err(format!(
                 "管理员权限操作执行失败（退出码 {exit_code}），详情请查看运行日志"
             ));
@@ -188,137 +216,330 @@ fn run_self_elevated(arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn deploy_protected_binary(current_exe: &Path, target_exe: &Path, old_exe: &Path) -> Result<(), String> {
-    let Err(copy_err) = std::fs::copy(current_exe, target_exe) else {
-        return Ok(());
-    };
-    if !target_exe.exists() {
-        return Err(format!(
-            "无法复制程序到受保护目录 {}: {copy_err}",
-            target_exe.display()
-        ));
+fn lock_service_operation() -> Result<std::fs::File, String> {
+    let dir = protected_service_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("无法创建受保护服务目录 {}: {e}", dir.display()))?;
+
+    // 同一时间只允许一个提权进程更新服务和程序文件，关闭文件句柄时自动清除锁文件。
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(dir.join(".service-operation"))
+        .map_err(|e| format!("无法取得 Windows 服务操作锁: {e}"))
+}
+
+fn stop_service(service: &ServiceHandle) -> Result<(), String> {
+    let deadline = Instant::now() + SERVICE_TRANSITION_TIMEOUT;
+    let mut stop_sent = false;
+    loop {
+        let mut status = read_service_status(service)?;
+        if status.dwCurrentState == SERVICE_STOPPED {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("等待 Windows 服务停止超时".to_string());
+        }
+        if !stop_sent && matches!(status.dwCurrentState, SERVICE_RUNNING | SERVICE_PAUSED) {
+            match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
+                Ok(()) => stop_sent = true,
+                Err(e)
+                    if e.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult()
+                        || e.code() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() => {}
+                Err(e) => return Err(format!("停止 Windows 服务失败: {e}")),
+            }
+        }
+        std::thread::sleep(SERVICE_POLL_INTERVAL);
+    }
+}
+
+fn start_service(service: &ServiceHandle) -> Result<(), String> {
+    match unsafe { StartServiceW(service.0, None) } {
+        Ok(()) => {}
+        Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => {}
+        Err(e) => return Err(format!("启动 Windows 服务失败: {e}")),
     }
 
-    // Windows allows renaming an in-use executable out of the way so the new
-    // binary can be copied into place without requiring the tray process to exit.
-    let _ = std::fs::remove_file(old_exe);
-    std::fs::rename(target_exe, old_exe).map_err(|rename_err| {
-        format!(
-            "无法覆盖受保护目录中的程序 {}（复制失败: {copy_err}；重命名旧文件失败: {rename_err}）",
-            target_exe.display()
-        )
-    })?;
-    if let Err(retry_err) = std::fs::copy(current_exe, target_exe) {
-        let _ = std::fs::rename(old_exe, target_exe);
-        return Err(format!(
-            "无法复制程序到受保护目录 {}: {retry_err}",
-            target_exe.display()
-        ));
+    let deadline = Instant::now() + SERVICE_TRANSITION_TIMEOUT;
+    loop {
+        let status = read_service_status(service)?;
+        match status.dwCurrentState {
+            SERVICE_RUNNING => return Ok(()),
+            SERVICE_START_PENDING if Instant::now() < deadline => {
+                std::thread::sleep(SERVICE_POLL_INTERVAL);
+            }
+            SERVICE_START_PENDING => return Err("等待 Windows 服务启动超时".to_string()),
+            _ => {
+                return Err(format!(
+                    "Windows 服务启动失败（状态 {}，系统退出码 {}，服务退出码 {}）",
+                    status.dwCurrentState.0,
+                    status.dwWin32ExitCode,
+                    status.dwServiceSpecificExitCode,
+                ));
+            }
+        }
     }
-    Ok(())
+}
+
+fn wait_for_service_removal(scm: &ServiceHandle) -> Result<(), String> {
+    let deadline = Instant::now() + SERVICE_TRANSITION_TIMEOUT;
+    loop {
+        match open_service(scm, SERVICE_QUERY_STATUS) {
+            Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => return Ok(()),
+            Err(e) if e.code() != ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {
+                return Err(format!("无法确认 Windows 服务卸载结果: {e}"));
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err("等待 Windows 服务删除超时，请关闭打开服务属性的窗口后重试".to_string());
+        }
+        std::thread::sleep(SERVICE_POLL_INTERVAL);
+    }
+}
+
+fn delete_service(scm: &ServiceHandle, service: ServiceHandle) -> Result<(), String> {
+    stop_service(&service)?;
+    match unsafe { DeleteService(service.0) } {
+        Ok(()) => {}
+        Err(e) if e.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {}
+        Err(e) => return Err(format!("删除 Windows 服务失败: {e}")),
+    }
+    // SCM 在所有服务句柄关闭后才移除服务注册。
+    drop(service);
+    wait_for_service_removal(scm)
+}
+
+fn read_service_config(service: &ServiceHandle) -> Result<(Vec<u16>, SERVICE_START_TYPE), String> {
+    // QueryServiceConfigW 的配置缓冲区上限为 8 KiB，用 usize 数组满足结构体对齐要求。
+    let mut buffer = [0usize; 8192 / std::mem::size_of::<usize>()];
+    let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+    let mut needed = 0;
+    unsafe {
+        QueryServiceConfigW(service.0, Some(config), 8192, &mut needed)
+            .map_err(|e| format!("无法读取 Windows 服务配置: {e}"))?;
+        let command = (*config).lpBinaryPathName.as_wide();
+        let command = command.iter().copied().chain([0]).collect();
+        Ok((command, (*config).dwStartType))
+    }
+}
+
+fn update_service_config(
+    service: &ServiceHandle,
+    command: &[u16],
+    start_type: SERVICE_START_TYPE,
+) -> Result<(), String> {
+    let none = PCWSTR::null();
+    unsafe {
+        ChangeServiceConfigW(
+            service.0,
+            ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+            start_type,
+            SERVICE_ERROR(SERVICE_NO_CHANGE),
+            PCWSTR(command.as_ptr()),
+            none,
+            None,
+            none,
+            none,
+            none,
+            none,
+        )
+    }
+    .map_err(|e| format!("更新 Windows 服务配置失败: {e}"))
+}
+
+fn create_service(scm: &ServiceHandle, command: &[u16]) -> Result<ServiceHandle, String> {
+    let name = to_wide(SERVICE_NAME);
+    let display_name = to_wide(SERVICE_DISPLAY_NAME);
+    let none = PCWSTR::null();
+    unsafe {
+        CreateServiceW(
+            scm.0,
+            PCWSTR(name.as_ptr()),
+            PCWSTR(display_name.as_ptr()),
+            SERVICE_INSTALL_ACCESS | DELETE.0,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            PCWSTR(command.as_ptr()),
+            none,
+            None,
+            none,
+            none,
+            none,
+        )
+    }
+    .map(ServiceHandle)
+    .map_err(|e| format!("注册 Windows 服务失败: {e}"))
 }
 
 /// Executed when launched with `--install-service` (elevated).
-/// Deploys the executable to `%ProgramFiles%\ProfilePulse\ProfilePulse.exe` (admin-ACL protected)
-/// before registering the SYSTEM service to prevent CWE-732 local privilege escalation.
 pub fn install_and_start_service() -> Result<(), String> {
     let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-    let target_dir = protected_service_dir();
     let target_exe = protected_service_exe_path();
     let old_exe = protected_service_old_exe_path();
+    let staged_exe = protected_service_dir().join("ProfilePulse.exe.new");
+    let _operation = lock_service_operation()?;
+    let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
+    let previous_installation = match open_service(&scm, SERVICE_INSTALL_ACCESS) {
+        Ok(service) => {
+            let config = read_service_config(&service)?;
+            Some((service, config))
+        }
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => None,
+        Err(e) => return Err(format!("无法打开已有 Windows 服务: {e}")),
+    };
+    let command: Vec<u16> = std::iter::once(b'"' as u16)
+        .chain(target_exe.as_os_str().encode_wide())
+        .chain(to_wide("\" --service"))
+        .collect();
 
-    // Stop and delete any existing registration first so the service process releases target_exe.
-    let _ = Command::new("sc.exe")
-        .args(["stop", SERVICE_NAME])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output();
-    let _ = Command::new("sc.exe")
-        .args(["delete", SERVICE_NAME])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output();
-    std::thread::sleep(Duration::from_millis(500));
+    let mut created_service = None;
+    let mut restart_previous = false;
+    let mut saved_binary = false;
+    let mut replaced_binary = false;
+    let mut updated_config = false;
+    let mut attempted_start = false;
 
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("无法创建受保护服务目录 {}: {e}", target_dir.display()))?;
+    let result = (|| {
+        let deploy_binary = !same_windows_path(&current_exe, &target_exe);
+        if deploy_binary {
+            // 先准备完整的新文件，复制失败时继续使用运行中的旧版本。
+            std::fs::copy(&current_exe, &staged_exe)
+                .map_err(|e| format!("无法将新版程序复制到受保护目录: {e}"))?;
+        }
 
-    // Clean up any stale backup binary from a previous hot-replace.
-    let _ = std::fs::remove_file(&old_exe);
+        if let Some((service, _)) = &previous_installation {
+            let state = read_service_status(service)?.dwCurrentState;
+            stop_service(service)?;
+            restart_previous = matches!(
+                state,
+                SERVICE_RUNNING
+                    | SERVICE_START_PENDING
+                    | SERVICE_PAUSED
+                    | SERVICE_PAUSE_PENDING
+                    | SERVICE_CONTINUE_PENDING
+            );
+        }
 
-    if !same_windows_path(&current_exe, &target_exe) {
-        deploy_protected_binary(&current_exe, &target_exe, &old_exe)?;
+        if deploy_binary {
+            if target_exe
+                .try_exists()
+                .map_err(|e| format!("检查旧版程序失败: {e}"))?
+            {
+                if let Err(e) = std::fs::remove_file(&old_exe) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(format!("清理上次升级的备份失败: {e}"));
+                    }
+                }
+                std::fs::rename(&target_exe, &old_exe)
+                    .map_err(|e| format!("备份旧版服务程序失败: {e}"))?;
+                saved_binary = true;
+            } else {
+                saved_binary = old_exe
+                    .try_exists()
+                    .map_err(|e| format!("检查旧版备份失败: {e}"))?;
+            }
+            std::fs::rename(&staged_exe, &target_exe)
+                .map_err(|e| format!("部署新版服务程序失败: {e}"))?;
+            replaced_binary = true;
+        }
+
+        let service = if let Some((service, (previous_command, previous_start_type))) =
+            &previous_installation
+        {
+            if *previous_command != command || *previous_start_type != SERVICE_AUTO_START {
+                update_service_config(service, &command, SERVICE_AUTO_START)?;
+                updated_config = true;
+            }
+            service
+        } else {
+            let service = created_service.insert(create_service(&scm, &command)?);
+            let mut description = to_wide(SERVICE_DESCRIPTION);
+            let description = SERVICE_DESCRIPTIONW {
+                lpDescription: PWSTR(description.as_mut_ptr()),
+            };
+            unsafe {
+                ChangeServiceConfig2W(
+                    service.0,
+                    SERVICE_CONFIG_DESCRIPTION,
+                    Some((&description as *const SERVICE_DESCRIPTIONW).cast()),
+                )
+            }
+            .map_err(|e| format!("设置 Windows 服务说明失败: {e}"))?;
+            service
+        };
+        attempted_start = true;
+        start_service(service)
+    })();
+
+    if let Err(error) = result {
+        // 升级失败时先停下新版进程，再恢复服务配置、程序文件和原来的运行状态。
+        let recovery = (|| {
+            if let Some((service, (previous_command, previous_start_type))) = &previous_installation
+            {
+                if attempted_start {
+                    stop_service(service)?;
+                }
+                if updated_config {
+                    update_service_config(service, previous_command, *previous_start_type)?;
+                }
+            } else if let Some(service) = created_service.take() {
+                delete_service(&scm, service)?;
+            }
+            if replaced_binary {
+                std::fs::rename(&target_exe, &staged_exe)
+                    .map_err(|e| format!("移出新版服务程序失败: {e}"))?;
+            }
+            if saved_binary {
+                std::fs::rename(&old_exe, &target_exe)
+                    .map_err(|e| format!("恢复旧版服务程序失败: {e}"))?;
+            }
+            if let Some((service, _)) = &previous_installation {
+                if restart_previous {
+                    start_service(service)?;
+                }
+            }
+            Ok::<(), String>(())
+        })();
+        if recovery.is_ok() || !replaced_binary {
+            let _ = std::fs::remove_file(&staged_exe);
+        }
+        return Err(match recovery {
+            Ok(()) => error,
+            Err(recovery_error) => format!("{error}；回滚失败: {recovery_error}"),
+        });
     }
 
-    let bin_path = format!("\"{}\" --service", target_exe.to_string_lossy());
-    tracing::info!("Installing Windows service {SERVICE_NAME} -> {bin_path}");
-
-    let create_out = Command::new("sc.exe")
-        .args([
-            "create",
-            SERVICE_NAME,
-            "binPath=",
-            &bin_path,
-            "start=",
-            "auto",
-            "DisplayName=",
-            SERVICE_DISPLAY_NAME,
-        ])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output()
-        .map_err(|e| format!("调用 sc.exe 失败: {e}"))?;
-
-    if !create_out.status.success() {
-        let err = String::from_utf8_lossy(&create_out.stdout);
-        return Err(format!("注册 Windows 服务失败: {err}"));
-    }
-
-    let _ = Command::new("sc.exe")
-        .args(["description", SERVICE_NAME, SERVICE_DESCRIPTION])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output();
-
-    let start_out = Command::new("sc.exe")
-        .args(["start", SERVICE_NAME])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output()
-        .map_err(|e| format!("启动服务失败: {e}"))?;
-
-    if !start_out.status.success() {
-        let out_str = String::from_utf8_lossy(&start_out.stdout);
-        tracing::warn!("sc start output: {out_str}");
-    }
-
-    tracing::info!("Windows service {SERVICE_NAME} installed and started.");
+    tracing::info!(
+        "Windows service {SERVICE_NAME} is running from {}",
+        target_exe.display()
+    );
     Ok(())
 }
 
 /// Executed when launched with `--uninstall-service` (elevated).
 pub fn uninstall_service() -> Result<(), String> {
-    tracing::info!("Uninstalling Windows service {SERVICE_NAME}");
-    let _ = Command::new("sc.exe")
-        .args(["stop", SERVICE_NAME])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output();
-    std::thread::sleep(Duration::from_millis(500));
-
-    let del_out = Command::new("sc.exe")
-        .args(["delete", SERVICE_NAME])
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output()
-        .map_err(|e| format!("调用 sc.exe 失败: {e}"))?;
-
-    if !del_out.status.success() {
-        let out_str = String::from_utf8_lossy(&del_out.stdout);
-        return Err(format!("卸载 Windows 服务失败: {out_str}"));
+    let operation = lock_service_operation()?;
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    match open_service(&scm, SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE.0) {
+        Ok(service) => delete_service(&scm, service)?,
+        Err(e) if e.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {
+            wait_for_service_removal(&scm)?;
+        }
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {}
+        Err(e) => return Err(format!("无法打开待卸载的 Windows 服务: {e}")),
     }
 
-    // Best-effort cleanup of deployed binaries and empty directory (ignore in-use errors).
-    let target_exe = protected_service_exe_path();
-    let old_exe = protected_service_old_exe_path();
-    let target_dir = protected_service_dir();
-    let _ = std::fs::remove_file(&target_exe);
-    let _ = std::fs::remove_file(&old_exe);
-    let _ = std::fs::remove_dir(&target_dir);
-
+    // 已退出的服务程序仍可能由托盘实例占用，注册删除后再尽量清理程序文件。
+    let _ = std::fs::remove_file(protected_service_exe_path());
+    let _ = std::fs::remove_file(protected_service_old_exe_path());
+    let _ = std::fs::remove_file(protected_service_dir().join("ProfilePulse.exe.new"));
+    drop(operation);
+    let _ = std::fs::remove_dir(protected_service_dir());
     tracing::info!("Windows service {SERVICE_NAME} uninstalled.");
     Ok(())
 }
@@ -334,7 +555,7 @@ fn report_service_status(state: u32, exit_code: u32) {
     } else {
         0
     };
-    let mut status = SERVICE_STATUS {
+    let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE(state),
         dwControlsAccepted: controls,
@@ -344,7 +565,7 @@ fn report_service_status(state: u32, exit_code: u32) {
         dwWaitHint: 0,
     };
     unsafe {
-        let _ = SetServiceStatus(handle, &mut status);
+        let _ = SetServiceStatus(handle, &status);
     }
 }
 

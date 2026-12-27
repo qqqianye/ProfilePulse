@@ -82,6 +82,7 @@ impl DebounceStateMachine {
         now_ms: u64,
     ) -> EngineDecision {
         if app.is_transient || Self::is_ignored(config, &app.process_name) {
+            self.clear_pending();
             return EngineDecision::IgnoreTransient {
                 process_name: app.process_name,
             };
@@ -101,7 +102,12 @@ impl DebounceStateMachine {
             return EngineDecision::ApplyImmediately { app, target };
         }
 
-        let deadline_ms = now_ms.saturating_add(debounce_ms);
+        // 同一进程的标题可能持续变化，仍然回退到相同目标时沿用首次截止时间。
+        let deadline_ms = self
+            .pending_fallback
+            .as_ref()
+            .filter(|p| p.app.pid == app.pid && p.target == target)
+            .map_or_else(|| now_ms.saturating_add(debounce_ms), |p| p.deadline_ms);
         self.pending_fallback = Some(PendingFallback {
             deadline_ms,
             app: app.clone(),
@@ -495,7 +501,12 @@ mod tests {
         ));
 
         // User holds Alt+Tab (task switcher overlay) -> ignored, NO fallback scheduled!
-        let alt_tab = make_app("TaskSwitcher.exe", r"C:\Windows\TaskSwitcher.exe", 150, true);
+        let alt_tab = make_app(
+            "TaskSwitcher.exe",
+            r"C:\Windows\TaskSwitcher.exe",
+            150,
+            true,
+        );
         assert!(matches!(
             sm.on_foreground_event(alt_tab, &cfg, 150),
             EngineDecision::IgnoreTransient { .. }
@@ -504,6 +515,11 @@ mod tests {
 
         // Even 10 seconds later while still holding Alt+Tab, no fallback fires
         assert!(sm.poll_due_fallback(10_500).is_none());
+
+        // 切换器出现前已安排的回退也要撤销。
+        sm.on_foreground_event(make_app("other.exe", "", 11_000, false), &cfg, 11_000);
+        sm.on_foreground_event(make_app("TaskSwitcher.exe", "", 11_050, true), &cfg, 11_050);
+        assert!(sm.poll_due_fallback(11_200).is_none());
     }
 
     #[test]
@@ -556,6 +572,9 @@ mod tests {
                 ..
             }
         ));
+        let mut renamed = make_app("browser.exe", r"C:\Program Files\browser.exe", 710, false);
+        renamed.window_title = Some("新标签页".into());
+        sm.on_foreground_event(renamed, &cfg, 710);
         match sm.poll_due_fallback(720) {
             Some(EngineDecision::ApplyImmediately { target, .. }) => assert!(target.is_default),
             other => panic!("expected fallback apply, got {:?}", other),
@@ -565,9 +584,36 @@ mod tests {
     #[test]
     fn ring_buffer_evicts_oldest_entries() {
         let mut buf = SwitchLogBuffer::new(2);
-        buf.push("t1".into(), "a.exe".into(), "R1".into(), "d1".into(), "p1".into(), SwitchStatus::Applied, 0.5, None);
-        buf.push("t2".into(), "b.exe".into(), "R2".into(), "d1".into(), "p2".into(), SwitchStatus::Applied, 0.6, None);
-        buf.push("t3".into(), "c.exe".into(), "R3".into(), "d1".into(), "p3".into(), SwitchStatus::Applied, 0.7, None);
+        buf.push(
+            "t1".into(),
+            "a.exe".into(),
+            "R1".into(),
+            "d1".into(),
+            "p1".into(),
+            SwitchStatus::Applied,
+            0.5,
+            None,
+        );
+        buf.push(
+            "t2".into(),
+            "b.exe".into(),
+            "R2".into(),
+            "d1".into(),
+            "p2".into(),
+            SwitchStatus::Applied,
+            0.6,
+            None,
+        );
+        buf.push(
+            "t3".into(),
+            "c.exe".into(),
+            "R3".into(),
+            "d1".into(),
+            "p3".into(),
+            SwitchStatus::Applied,
+            0.7,
+            None,
+        );
         let list = buf.list();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, 3);

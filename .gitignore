@@ -19,3 +19,7 @@ Thumbs.db
 
 # Local portable build output
 release/
+
+# Workspace-local tools and planning notes
+/.toolchain/
+/.planning/

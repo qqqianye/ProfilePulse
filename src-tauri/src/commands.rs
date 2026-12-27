@@ -1,12 +1,12 @@
 use crate::config::{
-    default_config_dir, default_conflicting_processes, default_ignored_processes,
-    merge_missing_case_insensitive, AppConfig, AppRule, DeviceConfig, HidPacket, RuleBinding,
-    Settings,
+    backup_config_before_import, default_config_dir, default_conflicting_processes,
+    default_ignored_processes, merge_missing_case_insensitive, AppConfig, AppRule, DeviceConfig,
+    HidPacket, RuleBinding, Settings,
 };
 use crate::hid::DispatchOutcome;
 use crate::logger;
 use crate::platform::RunningAppInfo;
-use crate::runtime::{CoreRuntime, RuntimeSnapshot, LOCK_DEFAULT_RULE_ID};
+use crate::runtime::{CoreRuntime, RuntimeSnapshot};
 use crate::sniffer::SnifferStatusSnapshot;
 use crate::webview_sniffer;
 use serde::{Deserialize, Serialize};
@@ -26,19 +26,42 @@ fn now_epoch_ms() -> u64 {
 
 /// Synchronize OS autostart state only when the desired state differs from the current state,
 /// preventing `disable()` from failing with `os error 2` when the Run registry value is absent.
-fn sync_autostart(app: &AppHandle, desired: bool) -> Result<(), String> {
+fn save_with_autostart(
+    app: &AppHandle,
+    runtime: &CoreRuntime,
+    change: impl FnOnce(&mut AppConfig) -> Result<(), String>,
+) -> Result<AppConfig, String> {
     let autostart_mgr = app.autolaunch();
-    let current = autostart_mgr.is_enabled().unwrap_or(false);
-    if desired && !current {
-        autostart_mgr
-            .enable()
-            .map_err(|e| format!("开启开机自启失败：{e}"))?;
-    } else if !desired && current {
-        autostart_mgr
-            .disable()
-            .map_err(|e| format!("关闭开机自启失败：{e}"))?;
+    let apply = |enabled| {
+        if enabled {
+            autostart_mgr.enable()
+        } else {
+            autostart_mgr.disable()
+        }
+    };
+    let mut restore = None;
+    let saved = runtime.mutate_config(|cfg| {
+        change(cfg)?;
+        cfg.validate()?;
+        let current = autostart_mgr
+            .is_enabled()
+            .map_err(|e| format!("查询开机自启失败：{e}"))?;
+        if current != cfg.settings.autostart {
+            apply(cfg.settings.autostart).map_err(|e| format!("修改开机自启失败：{e}"))?;
+            restore = Some(current);
+        }
+        Ok(())
+    });
+    match saved {
+        Ok((cfg, ())) => Ok(cfg),
+        Err(e) => {
+            // 写盘失败时恢复本次修改前的系统自启状态。
+            if let Some(previous) = restore {
+                apply(previous).map_err(|err| format!("{e}，恢复开机自启失败：{err}"))?;
+            }
+            Err(e)
+        }
     }
-    Ok(())
 }
 
 /// Remove bindings referencing `(device_id, removed_action_id)` from all rules and default bindings.
@@ -53,6 +76,9 @@ fn prune_removed_device_actions(
     for rule in &mut cfg.rules {
         rule.bindings
             .retain(|b| !(b.device_id == device_id && removed_actions.contains(&b.action_id)));
+        if rule.bindings.is_empty() {
+            rule.enabled = false;
+        }
     }
     cfg.default_bindings
         .retain(|b| !(b.device_id == device_id && removed_actions.contains(&b.action_id)));
@@ -216,6 +242,9 @@ pub fn delete_device(
         cfg.devices.retain(|d| d.device_id != device_id);
         for rule in &mut cfg.rules {
             rule.bindings.retain(|b| b.device_id != device_id);
+            if rule.bindings.is_empty() {
+                rule.enabled = false;
+            }
         }
         cfg.default_bindings.retain(|b| b.device_id != device_id);
         Ok(())
@@ -262,12 +291,6 @@ pub fn delete_rule(
         cfg.rules.retain(|r| r.id != rule_id);
         Ok(())
     })?;
-    {
-        let mut locked = runtime.locked_rule_id.lock().unwrap();
-        if locked.as_deref() == Some(rule_id.as_str()) {
-            *locked = None;
-        }
-    }
     runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
@@ -298,12 +321,11 @@ pub fn update_settings(
     runtime: State<'_, Arc<CoreRuntime>>,
     settings: Settings,
 ) -> Result<AppConfig, String> {
-    sync_autostart(&app, settings.autostart)?;
-
-    let (cfg, ()) = runtime.mutate_config(|cfg| {
+    let cfg = save_with_autostart(&app, &runtime, |cfg| {
         cfg.settings = settings;
         Ok(())
     })?;
+    runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
 }
@@ -342,6 +364,7 @@ pub fn merge_default_processes(
         Ok(added)
     })?;
     if added_count > 0 {
+        runtime.sync_after_config_mutation();
         tracing::info!("Merged {added_count} default {:?} processes.", kind);
         let _ = app.emit("runtime-updated", ());
     }
@@ -366,24 +389,14 @@ pub fn import_config_json(
         serde_json::from_str(&raw_json).map_err(|e| format!("配置 JSON 格式无效: {e}"))?;
     parsed.validate()?;
 
-    sync_autostart(&app, parsed.settings.autostart)?;
-
-    let (cfg, ()) = runtime.mutate_config(|cfg| {
+    let cfg = save_with_autostart(&app, &runtime, |cfg| {
+        backup_config_before_import(&runtime.config_path)?;
         *cfg = parsed;
         Ok(())
     })?;
 
     runtime.hid_manager.lock().unwrap().clear_all_states();
     runtime.sync_wake_monitor();
-    {
-        let mut locked = runtime.locked_rule_id.lock().unwrap();
-        if locked
-            .as_deref()
-            .is_some_and(|id| id != LOCK_DEFAULT_RULE_ID && !cfg.rules.iter().any(|r| r.id == id))
-        {
-            *locked = None;
-        }
-    }
     runtime.sync_after_config_mutation();
     let _ = app.emit("runtime-updated", ());
     Ok(cfg)
@@ -401,7 +414,9 @@ pub fn get_config_dir_path() -> String {
 
 #[tauri::command]
 pub fn open_config_directory(runtime: State<'_, Arc<CoreRuntime>>) -> Result<(), String> {
-    runtime.system_inspector.open_directory(&default_config_dir())
+    runtime
+        .system_inspector
+        .open_directory(&default_config_dir())
 }
 
 #[tauri::command]
@@ -424,8 +439,36 @@ pub async fn test_device_action(
         .cloned()
         .ok_or_else(|| format!("未找到设备 '{device_id}'"))?;
 
-    let outcome = runtime.dispatch_single_action(&dev, &action_id, true);
-    runtime.sync_wake_monitor();
+    let packets = dev
+        .actions
+        .get(&action_id)
+        .ok_or_else(|| format!("动作 '{action_id}' 不存在"))?;
+    let result = runtime.test_packets(dev.matchers, packets.clone()).await;
+    let _ = app.emit("runtime-updated", ());
+    let stats = result.map_err(|e| format!("测试发送失败：{e}"))?;
+    Ok(format!(
+        "测试成功：通过 {} 发送 {} 条报文",
+        stats.matched_transport, stats.packets_sent
+    ))
+}
+
+#[tauri::command]
+pub async fn retry_device_action(
+    app: AppHandle,
+    runtime: State<'_, Arc<CoreRuntime>>,
+    device_id: String,
+    action_id: String,
+) -> Result<String, String> {
+    let dev = runtime
+        .get_config()
+        .devices
+        .into_iter()
+        .find(|d| d.device_id == device_id)
+        .ok_or_else(|| format!("未找到设备 '{device_id}'"))?;
+    let outcome = runtime
+        .dispatch_single_action(&dev, &action_id, true, false)
+        .await
+        .ok_or_else(|| "当前目标已变更或已暂停，请刷新后重试".to_string())?;
     let _ = app.emit("runtime-updated", ());
 
     match outcome {
@@ -433,7 +476,7 @@ pub async fn test_device_action(
             transport,
             packets_sent,
         } => Ok(format!(
-            "测试成功：通过 {transport} 发送 {packets_sent} 条报文"
+            "重试成功：通过 {transport} 发送 {packets_sent} 条报文"
         )),
         DispatchOutcome::DeferredPending { reason } => Err(format!(
             "发送失败（设备可能未连接、休眠中或被其他程序占用）：{reason}"
@@ -458,9 +501,7 @@ pub async fn test_raw_packets(
         "Testing raw packets: vid={vid} pid={pid} count={}",
         packets.len()
     );
-    if packets.is_empty() {
-        return Err("待发送报文列表不能为空".to_string());
-    }
+    crate::config::validate_packets(&packets)?;
 
     let matcher = crate::config::HidMatcher {
         transport: "sniffer-test".into(),
@@ -470,19 +511,14 @@ pub async fn test_raw_packets(
         usage,
     };
     matcher.validate()?;
-    for (idx, pkt) in packets.iter().enumerate() {
-        pkt.validate()
-            .map_err(|e| format!("第 {} 条报文无效：{e}", idx + 1))?;
-    }
 
     if webview_sniffer::close_sniffer_window(&app) {
         tokio::time::sleep(Duration::from_millis(160)).await;
     }
 
-    let stats = runtime
-        .hid_executor
-        .send_packets(&[matcher], &packets)
-        .map_err(|e| format!("测试发送失败：{e}"))?;
+    let result = runtime.test_packets(vec![matcher], packets).await;
+    let _ = app.emit("runtime-updated", ());
+    let stats = result.map_err(|e| format!("测试发送失败：{e}"))?;
 
     Ok(format!("测试成功：已发送 {} 条报文", stats.packets_sent))
 }
@@ -510,14 +546,16 @@ pub async fn is_sniffer_browser_open(app: AppHandle) -> bool {
 pub fn sniffer_select_recent_packet(
     app: AppHandle,
     runtime: State<'_, Arc<CoreRuntime>>,
-    index: usize,
-) -> SnifferStatusSnapshot {
+    id: u64,
+) -> Result<SnifferStatusSnapshot, String> {
     let mut session = runtime.sniffer.lock().unwrap();
-    let _ = session.select_recent_packet(index);
+    session
+        .select_recent_packet(id)
+        .ok_or_else(|| "该报文已过期，请重新选择".to_string())?;
     let snap = session.snapshot();
     drop(session);
     let _ = app.emit("sniffer-updated", ());
-    snap
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -610,5 +648,9 @@ mod tests {
             .any(|b| b.device_id == "kb-1" && b.action_id == "profile_deleted"));
         assert_eq!(cfg.default_bindings.len(), 1);
         assert_eq!(cfg.default_bindings[0].device_id, "kb-1");
+        prune_removed_device_actions(&mut cfg, "kb-1", &removed);
+        assert!(cfg.rules[0].enabled);
+        prune_removed_device_actions(&mut cfg, "mouse-1", &HashSet::from(["profile_keep".into()]));
+        assert!(!cfg.rules[0].enabled);
     }
 }

@@ -5,6 +5,7 @@ use crate::platform::{
     match_conflicting_process, ConflictingDriverInfo, ForegroundWatcher, RunningAppInfo,
     SystemInspector, WakeMonitor, WakeSignal,
 };
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
@@ -12,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use windows::core::{s, w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -37,15 +38,19 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
     EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    PostThreadMessageW, RegisterClassW, TranslateMessage, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, GWL_EXSTYLE, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_DEVICECHANGE, WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_SESSION_UNLOCK,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, KillTimer,
+    PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage, CHILDID_SELF,
+    DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWL_EXSTYLE, MSG, OBJID_WINDOW,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_DEVICECHANGE, WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WTS_CONSOLE_CONNECT, WTS_SESSION_UNLOCK,
 };
 
-const WM_APP_SET_WAKE_ACTIVE: u32 = WM_APP + 101;
+const DEVICE_CHANGE_TIMER_ID: usize = 1;
+const DEVICE_CHANGE_COALESCE_MS: u32 = 250;
+const MOUSE_WAKE_INTERVAL: Duration = Duration::from_millis(125);
 const MAX_WIN32_PATH_CHARS: usize = 32_768;
 const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
@@ -55,8 +60,13 @@ static FOREGROUND_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<ForegroundApp>
 static WAKE_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<WakeSignal>>>> = OnceLock::new();
 static WAKE_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
 
-type NtQuerySystemInformationFn =
-    unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+thread_local! {
+    static LAST_FOREGROUND_TITLE: RefCell<Option<(HWND, String)>> = const { RefCell::new(None) };
+    static LAST_MOUSE_WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static DEVICE_CHANGE_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+type NtQuerySystemInformationFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
 
 static NT_QUERY_SYS_INFO: OnceLock<Option<NtQuerySystemInformationFn>> = OnceLock::new();
 
@@ -77,7 +87,10 @@ fn get_nt_query_system_information() -> Option<NtQuerySystemInformationFn> {
     *NT_QUERY_SYS_INFO.get_or_init(|| unsafe {
         let hmod = GetModuleHandleW(w!("ntdll.dll")).ok()?;
         let proc = GetProcAddress(hmod, s!("NtQuerySystemInformation"))?;
-        Some(std::mem::transmute::<_, NtQuerySystemInformationFn>(proc))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtQuerySystemInformationFn,
+        >(proc))
     })
 }
 
@@ -94,9 +107,7 @@ fn nt_device_path_to_win32(nt_path: &str) -> String {
     for letter in b'A'..=b'Z' {
         let drive_wide = [letter as u16, b':' as u16, 0u16];
         let mut target_buf = [0u16; 512];
-        let copied = unsafe {
-            QueryDosDeviceW(PCWSTR(drive_wide.as_ptr()), Some(&mut target_buf))
-        };
+        let copied = unsafe { QueryDosDeviceW(PCWSTR(drive_wide.as_ptr()), Some(&mut target_buf)) };
         if copied == 0 {
             continue;
         }
@@ -282,7 +293,7 @@ unsafe extern "system" fn enum_uwp_child_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     BOOL(1)
 }
 
-fn resolve_window_process(hwnd: HWND) -> Option<(u32, String, String, String)> {
+fn resolve_window_process(hwnd: HWND) -> Option<(u32, String, String)> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -323,18 +334,18 @@ fn resolve_window_process(hwnd: HWND) -> Option<(u32, String, String, String)> {
             }
         }
 
-        let title = get_window_title(hwnd);
-        Some((pid, process_name, exe_path, title))
+        Some((pid, process_name, exe_path))
     }
 }
 
-fn build_foreground_app(hwnd: HWND) -> Option<ForegroundApp> {
+fn build_foreground_app(hwnd: HWND, title: Option<String>) -> Option<ForegroundApp> {
     if hwnd.0.is_null() {
         return None;
     }
     let class_name = get_window_class_name(hwnd);
     let transient = is_transient_shell_class(&class_name) || is_tool_window(hwnd);
-    let (pid, process_name, exe_path, title) = resolve_window_process(hwnd)?;
+    let (pid, process_name, exe_path) = resolve_window_process(hwnd)?;
+    let title = title.unwrap_or_else(|| get_window_title(hwnd));
     Some(ForegroundApp {
         pid,
         process_name,
@@ -347,10 +358,10 @@ fn build_foreground_app(hwnd: HWND) -> Option<ForegroundApp> {
 
 fn capture_current_foreground() -> Option<ForegroundApp> {
     let hwnd = unsafe { GetForegroundWindow() };
-    build_foreground_app(hwnd)
+    build_foreground_app(hwnd, None)
 }
 
-fn emit_foreground_app(app: ForegroundApp) {
+fn emit_foreground_app(hwnd: HWND, app: ForegroundApp) {
     let Some(lock) = FOREGROUND_TX.get() else {
         return;
     };
@@ -358,32 +369,56 @@ fn emit_foreground_app(app: ForegroundApp) {
         return;
     };
     if let Some(tx) = guard.as_ref() {
+        LAST_FOREGROUND_TITLE.with(|last| {
+            *last.borrow_mut() = Some((hwnd, app.window_title.clone().unwrap_or_default()));
+        });
         let _ = tx.send(app);
     }
 }
 
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
-    _id_child: i32,
+    id_child: i32,
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if id_object != OBJID_WINDOW.0 {
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
         return;
     }
     // Always re-query GetForegroundWindow() so out-of-context callbacks reflect the real active window
     // during rapid focus transitions (e.g. game splash -> main window).
     let actual_hwnd = GetForegroundWindow();
+    let is_title_event = event == EVENT_OBJECT_NAMECHANGE;
+    if is_title_event && (hwnd.0.is_null() || hwnd != actual_hwnd) {
+        return;
+    }
     let target_hwnd = if !actual_hwnd.0.is_null() {
         actual_hwnd
     } else {
         hwnd
     };
-    if let Some(app) = build_foreground_app(target_hwnd) {
-        emit_foreground_app(app);
+    let title = if is_title_event {
+        let title = get_window_title(hwnd);
+        // Windows 可能对同一标题反复发通知，先过滤重复再查询进程路径。
+        let duplicate = LAST_FOREGROUND_TITLE.with(|last| {
+            last.borrow()
+                .as_ref()
+                .is_some_and(|(last_hwnd, last_title)| *last_hwnd == hwnd && *last_title == title)
+        });
+        if duplicate {
+            return;
+        }
+        Some(title)
+    } else {
+        None
+    };
+    if let Some(app) = build_foreground_app(target_hwnd, title) {
+        if !is_title_event || GetForegroundWindow() == target_hwnd {
+            emit_foreground_app(target_hwnd, app);
+        }
     }
 }
 
@@ -427,6 +462,11 @@ impl ForegroundWatcher for WindowsForegroundWatcher {
                     0,
                     flags,
                 );
+                if hook_fg.is_invalid() {
+                    let _ = ready_tx
+                        .send(Err("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed".into()));
+                    return;
+                }
                 let hook_min_end = SetWinEventHook(
                     EVENT_SYSTEM_MINIMIZEEND,
                     EVENT_SYSTEM_MINIMIZEEND,
@@ -436,16 +476,24 @@ impl ForegroundWatcher for WindowsForegroundWatcher {
                     0,
                     flags,
                 );
-
-                if hook_fg.is_invalid() {
-                    let _ = ready_tx.send(Err("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed".into()));
-                    return;
+                let hook_title = SetWinEventHook(
+                    EVENT_OBJECT_NAMECHANGE,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                if hook_title.is_invalid() {
+                    tracing::warn!("SetWinEventHook(EVENT_OBJECT_NAMECHANGE) failed");
                 }
                 let _ = ready_tx.send(Ok(tid));
 
                 // Immediately capture and emit the initial foreground window at startup.
-                if let Some(initial_app) = capture_current_foreground() {
-                    emit_foreground_app(initial_app);
+                let hwnd = GetForegroundWindow();
+                if let Some(initial_app) = build_foreground_app(hwnd, None) {
+                    emit_foreground_app(hwnd, initial_app);
                 }
 
                 let mut msg = MSG::default();
@@ -454,9 +502,10 @@ impl ForegroundWatcher for WindowsForegroundWatcher {
                     DispatchMessageW(&msg);
                 }
 
-                let _ = UnhookWinEvent(hook_fg);
-                if !hook_min_end.is_invalid() {
-                    let _ = UnhookWinEvent(hook_min_end);
+                for hook in [hook_fg, hook_min_end, hook_title] {
+                    if !hook.is_invalid() {
+                        let _ = UnhookWinEvent(hook);
+                    }
                 }
             })
             .map_err(|e| format!("Failed to spawn foreground thread: {e}"))?;
@@ -485,14 +534,22 @@ impl ForegroundWatcher for WindowsForegroundWatcher {
     }
 }
 
-unsafe fn set_raw_input_mouse_registration(hwnd: HWND, enable: bool) {
+unsafe fn set_raw_input_mouse_registration(hwnd: HWND, enable: bool) -> windows::core::Result<()> {
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // Generic Desktop Controls
         usUsage: 0x02,     // Mouse
-        dwFlags: if enable { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
-        hwndTarget: if enable { hwnd } else { HWND(std::ptr::null_mut()) },
+        dwFlags: if enable {
+            RIDEV_INPUTSINK
+        } else {
+            RIDEV_REMOVE
+        },
+        hwndTarget: if enable {
+            hwnd
+        } else {
+            HWND(std::ptr::null_mut())
+        },
     };
-    let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
 }
 
 fn emit_wake_signal(sig: WakeSignal) {
@@ -514,23 +571,53 @@ unsafe extern "system" fn wake_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_APP_SET_WAKE_ACTIVE => {
-            let enable = wparam.0 != 0;
-            WAKE_ACTIVE_FLAG.store(enable, Ordering::SeqCst);
-            set_raw_input_mouse_registration(hwnd, enable);
-            LRESULT(0)
-        }
         WM_INPUT => {
             if WAKE_ACTIVE_FLAG.load(Ordering::SeqCst) {
-                emit_wake_signal(WakeSignal::MouseInput);
+                LAST_MOUSE_WAKE.with(|last| {
+                    let now = Instant::now();
+                    if last
+                        .get()
+                        .is_some_and(|previous| now - previous < MOUSE_WAKE_INTERVAL)
+                    {
+                        return;
+                    }
+                    last.set(Some(now));
+                    emit_wake_signal(WakeSignal::MouseInput);
+                });
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_DEVICECHANGE => {
-            if WAKE_ACTIVE_FLAG.load(Ordering::SeqCst) {
+        WM_DEVICECHANGE
+            if matches!(
+                wparam.0 as u32,
+                DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
+            ) =>
+        {
+            // 普通重连也要刷新设备状态。同一轮插拔的多条通知合成一次补发信号。
+            DEVICE_CHANGE_PENDING.with(|pending| {
+                if pending.get() {
+                    return;
+                }
+                if SetTimer(
+                    hwnd,
+                    DEVICE_CHANGE_TIMER_ID,
+                    DEVICE_CHANGE_COALESCE_MS,
+                    None,
+                ) != 0
+                {
+                    pending.set(true);
+                } else {
+                    emit_wake_signal(WakeSignal::DeviceChange);
+                }
+            });
+            LRESULT(1)
+        }
+        WM_TIMER if wparam.0 == DEVICE_CHANGE_TIMER_ID => {
+            if DEVICE_CHANGE_PENDING.with(|pending| pending.replace(false)) {
+                let _ = KillTimer(hwnd, DEVICE_CHANGE_TIMER_ID);
                 emit_wake_signal(WakeSignal::DeviceChange);
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            LRESULT(0)
         }
         WM_WTSSESSION_CHANGE => {
             let event = wparam.0 as u32;
@@ -550,8 +637,7 @@ unsafe extern "system" fn wake_wnd_proc(
     }
 }
 
-/// On-demand wireless wake monitor (WM_INPUT + WM_DEVICECHANGE) plus always-on
-/// session unlock (WTSRegisterSessionNotification) and sleep/resume (WM_POWERBROADCAST) listener.
+/// On-demand mouse wake plus always-on device changes, session unlock and system resume.
 pub struct WindowsWakeMonitor {
     hwnd_raw: Mutex<Option<isize>>,
     thread_id: AtomicU32,
@@ -625,7 +711,9 @@ impl WakeMonitor for WindowsWakeMonitor {
                     DispatchMessageW(&msg);
                 }
 
-                set_raw_input_mouse_registration(hwnd, false);
+                if WAKE_ACTIVE_FLAG.swap(false, Ordering::SeqCst) {
+                    let _ = set_raw_input_mouse_registration(hwnd, false);
+                }
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 let _ = DestroyWindow(hwnd);
             })
@@ -643,18 +731,19 @@ impl WakeMonitor for WindowsWakeMonitor {
     }
 
     fn set_active(&self, active: bool) {
-        if WAKE_ACTIVE_FLAG.load(Ordering::SeqCst) == active {
-            return;
-        }
-        if let Some(raw) = *self.hwnd_raw.lock().unwrap() {
-            let hwnd = HWND(raw as *mut std::ffi::c_void);
-            unsafe {
-                let _ = PostMessageW(
-                    hwnd,
-                    WM_APP_SET_WAKE_ACTIVE,
-                    WPARAM(if active { 1 } else { 0 }),
-                    LPARAM(0),
-                );
+        let hwnd_raw = self.hwnd_raw.lock().unwrap();
+        if let Some(raw) = *hwnd_raw {
+            if WAKE_ACTIVE_FLAG.load(Ordering::SeqCst) != active {
+                // Raw Input 按进程注册。同步执行注册后再更新监听状态。
+                let hwnd = HWND(raw as *mut c_void);
+                match unsafe { set_raw_input_mouse_registration(hwnd, active) } {
+                    Ok(()) => WAKE_ACTIVE_FLAG.store(active, Ordering::SeqCst),
+                    Err(error) => tracing::warn!(
+                        active,
+                        %error,
+                        "Failed to change raw mouse input registration"
+                    ),
+                }
             }
         }
     }
@@ -664,7 +753,7 @@ impl WakeMonitor for WindowsWakeMonitor {
     }
 
     fn stop(&self) {
-        self.set_active(false);
+        *self.hwnd_raw.lock().unwrap() = None;
         let tid = self.thread_id.swap(0, Ordering::SeqCst);
         if tid != 0 {
             unsafe {
@@ -693,9 +782,11 @@ unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) 
         return BOOL(1);
     }
     let list = &mut *(lparam.0 as *mut Vec<RunningAppInfo>);
-    if let Some((pid, process_name, exe_path, title)) = resolve_window_process(hwnd)
-        .filter(|(_, process_name, _, title)| !process_name.is_empty() && !title.is_empty())
-    {
+    let Some((pid, process_name, exe_path)) = resolve_window_process(hwnd) else {
+        return BOOL(1);
+    };
+    let title = get_window_title(hwnd);
+    if !process_name.is_empty() && !title.is_empty() {
         list.push(RunningAppInfo {
             pid,
             process_name,

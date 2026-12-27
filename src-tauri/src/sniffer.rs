@@ -6,6 +6,7 @@ pub const BASELINE_DURATION_MS: u64 = 1500;
 pub const CAPTURE_WINDOW_MS: u64 = 300;
 pub const FLASH_WEAR_PACKET_THRESHOLD: usize = 5;
 pub const RECENT_PACKETS_CAPACITY: usize = 30;
+const TIMING_TOLERANCE_MS: u64 = 10;
 
 /// Injected before page scripts run in the external WebHID driver window.
 /// Never touches `window.__TAURI__`; relays packets via native WebView2 `window.chrome.webview.postMessage`
@@ -31,8 +32,7 @@ pub const WEBHID_HOOK_SCRIPT: &str = r#"
   function sendPing() {
     postBridge({
       __profilepulse_hid_ping__: true,
-      hasWebHid: typeof navigator !== 'undefined' && typeof navigator.hid !== 'undefined',
-      url: typeof location !== 'undefined' ? location.href : ''
+      hasWebHid: typeof navigator !== 'undefined' && typeof navigator.hid !== 'undefined'
     });
   }
 
@@ -130,8 +130,6 @@ pub struct SnifferBridgePing {
     pub ping: bool,
     #[serde(default)]
     pub has_web_hid: bool,
-    #[serde(default)]
-    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +153,7 @@ pub struct CapturedRawPacket {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentRawPacket {
+    pub id: u64,
     pub vendor_id: String,
     pub product_id: String,
     pub product_name: String,
@@ -258,6 +257,7 @@ pub struct StabilityDiffResult {
 /// 1. 1.5s silent baseline sampling -> builds heartbeat/battery polling noise blacklist.
 /// 2. Action capture window -> locks onto first non-noise packet, captures for 300ms with relative `delayMs`, then auto-finishes.
 /// 3. Safety checks -> Flash wear warning (>5 packets) & two-click static vs. dynamic Diff verification.
+///
 /// Also keeps a live ring buffer of recent raw packets even during `Idle` so user actions are never silently lost.
 #[derive(Debug)]
 pub struct SnifferSession {
@@ -269,6 +269,7 @@ pub struct SnifferSession {
     noise_blacklist: HashSet<PacketFingerprint>,
     filtered_noise_count: usize,
     total_seen_packets: usize,
+    last_recent_packet_id: u64,
     recent_packets: VecDeque<RecentRawPacket>,
     active_device: Option<(u16, u16, String, u16, u16)>,
     captured_raw: Vec<(u64, HidPacket)>,
@@ -294,6 +295,7 @@ impl SnifferSession {
             noise_blacklist: HashSet::new(),
             filtered_noise_count: 0,
             total_seen_packets: 0,
+            last_recent_packet_id: 0,
             recent_packets: VecDeque::with_capacity(RECENT_PACKETS_CAPACITY),
             active_device: None,
             captured_raw: Vec::new(),
@@ -331,16 +333,18 @@ impl SnifferSession {
     }
 
     pub fn reset(&mut self) {
-        let connected = self.bridge_connected;
-        let has_hid = self.web_hid_available;
-        *self = Self::new();
-        self.bridge_connected = connected;
-        self.web_hid_available = has_hid;
+        *self = Self {
+            bridge_connected: self.bridge_connected,
+            web_hid_available: self.web_hid_available,
+            // 界面可能仍持有重置前的报文 ID，下一轮继续递增。
+            last_recent_packet_id: self.last_recent_packet_id,
+            ..Self::new()
+        };
     }
 
     /// Promote a single raw packet from the live stream into the active RecordedSequence.
-    pub fn select_recent_packet(&mut self, index: usize) -> Option<RecordedSequence> {
-        let raw = self.recent_packets.get(index)?.clone();
+    pub fn select_recent_packet(&mut self, id: u64) -> Option<RecordedSequence> {
+        let raw = self.recent_packets.iter().find(|raw| raw.id == id)?.clone();
         let seq = RecordedSequence {
             vendor_id: raw.vendor_id,
             product_id: raw.product_id,
@@ -400,6 +404,7 @@ impl SnifferSession {
         self.bridge_connected = true;
         self.web_hid_available = true;
         self.total_seen_packets += 1;
+        self.last_recent_packet_id += 1;
         let ts = pkt.ts;
 
         // Always record into the live recent-packet ring buffer (newest first)
@@ -408,6 +413,7 @@ impl SnifferSession {
             self.recent_packets.pop_back();
         }
         self.recent_packets.push_front(RecentRawPacket {
+            id: self.last_recent_packet_id,
             vendor_id: format_hex_u16(pkt.vendor_id),
             product_id: format_hex_u16(pkt.product_id),
             product_name: pkt.product_name.clone(),
@@ -459,8 +465,12 @@ impl SnifferSession {
                 None
             }
             SnifferPhase::CapturingWindow => {
-                if ts.saturating_sub(self.first_action_packet_ms) > CAPTURE_WINDOW_MS {
-                    return Some(self.finalize_capture());
+                // 仅将首包所属 HID 接口的报文纳入回放序列。
+                let (vid, pid, _, usage_page, usage) = self.active_device.as_ref()?;
+                if (*vid, *pid, *usage_page, *usage)
+                    != (pkt.vendor_id, pkt.product_id, pkt.usage_page, pkt.usage)
+                {
+                    return None;
                 }
                 if self.noise_blacklist.contains(&fp) {
                     self.filtered_noise_count += 1;
@@ -489,7 +499,9 @@ impl SnifferSession {
     fn finalize_capture(&mut self) -> RecordedSequence {
         self.phase = SnifferPhase::Completed;
         let (vid, pid, product_name, usage_page, usage) =
-            self.active_device.clone().unwrap_or((0, 0, "Unknown".into(), 0, 0));
+            self.active_device
+                .clone()
+                .unwrap_or((0, 0, "Unknown".into(), 0, 0));
         let packets: Vec<HidPacket> = self.captured_raw.iter().map(|(_, p)| p.clone()).collect();
         let flash_wear_warning = packets.len() > FLASH_WEAR_PACKET_THRESHOLD;
 
@@ -528,9 +540,13 @@ impl SnifferSession {
     }
 }
 
-/// Compare two consecutive recordings of the same action to detect static vs. rolling/dynamic protocols.
-pub fn compare_recordings(first: &RecordedSequence, second: &RecordedSequence) -> StabilityDiffResult {
+/// Compare the HID interface, reports and relative timing of two recordings.
+pub fn compare_recordings(
+    first: &RecordedSequence,
+    second: &RecordedSequence,
+) -> StabilityDiffResult {
     let mut diffs = Vec::new();
+    let mut timing_diffs = Vec::new();
     let max_len = first.packets.len().max(second.packets.len());
 
     for idx in 0..max_len {
@@ -539,8 +555,8 @@ pub fn compare_recordings(first: &RecordedSequence, second: &RecordedSequence) -
         match (p1, p2) {
             (Some(a), Some(b)) => {
                 if a.packet_type != b.packet_type
-                    || a.report_id.to_ascii_lowercase() != b.report_id.to_ascii_lowercase()
-                    || a.hex.to_ascii_lowercase() != b.hex.to_ascii_lowercase()
+                    || !a.report_id.eq_ignore_ascii_case(&b.report_id)
+                    || !a.hex.eq_ignore_ascii_case(&b.hex)
                 {
                     let changed = diff_hex_byte_offsets(&a.hex, &b.hex);
                     diffs.push(PacketByteDiff {
@@ -549,6 +565,14 @@ pub fn compare_recordings(first: &RecordedSequence, second: &RecordedSequence) -
                         second_hex: b.hex.clone(),
                         changed_byte_offsets: changed,
                     });
+                }
+                if a.delay_ms.abs_diff(b.delay_ms) > TIMING_TOLERANCE_MS {
+                    timing_diffs.push(format!(
+                        "第 {} 包（{} ms / {} ms）",
+                        idx + 1,
+                        a.delay_ms,
+                        b.delay_ms
+                    ));
                 }
             }
             (Some(a), None) => {
@@ -571,25 +595,37 @@ pub fn compare_recordings(first: &RecordedSequence, second: &RecordedSequence) -
         }
     }
 
-    if diffs.is_empty() {
-        StabilityDiffResult {
-            verdict: StabilityVerdict::StaticPerfect,
-            message: "静态指令：两次录制的报文完全一致，可直接离线回放。".to_string(),
-            packet_count_first: first.packets.len(),
-            packet_count_second: second.packets.len(),
-            diffs,
-        }
+    let mut messages = Vec::new();
+    if !first.vendor_id.eq_ignore_ascii_case(&second.vendor_id)
+        || !first.product_id.eq_ignore_ascii_case(&second.product_id)
+        || !first.usage_page.eq_ignore_ascii_case(&second.usage_page)
+        || !first.usage.eq_ignore_ascii_case(&second.usage)
+    {
+        messages.push("两次录制的 HID 设备接口不同（VID/PID/UsagePage/Usage）。".to_string());
+    }
+    if !diffs.is_empty() {
+        messages.push(format!("两次录制有 {} 个报文位置存在差异。", diffs.len()));
+    }
+    if !timing_diffs.is_empty() {
+        messages.push(format!(
+            "报文间隔相差超过 {TIMING_TOLERANCE_MS} ms 的位置为 {}。",
+            timing_diffs.join("、")
+        ));
+    }
+    let (verdict, message) = if messages.is_empty() {
+        (
+            StabilityVerdict::StaticPerfect,
+            format!("两次录制的设备接口和报文一致，报文间隔差均在 {TIMING_TOLERANCE_MS} ms 内。"),
+        )
     } else {
-        StabilityDiffResult {
-            verdict: StabilityVerdict::DynamicMismatch,
-            message: format!(
-                "检测到 {} 处报文字节变化：设备可能使用动态序号、时间戳或滚动校验协议，回放稳定性需实测验证。",
-                diffs.len()
-            ),
-            packet_count_first: first.packets.len(),
-            packet_count_second: second.packets.len(),
-            diffs,
-        }
+        (StabilityVerdict::DynamicMismatch, messages.join(""))
+    };
+    StabilityDiffResult {
+        verdict,
+        message,
+        packet_count_first: first.packets.len(),
+        packet_count_second: second.packets.len(),
+        diffs,
     }
 }
 
@@ -601,7 +637,10 @@ fn diff_hex_byte_offsets(hex_a: &str, hex_b: &str) -> Vec<usize> {
     for i in 0..max_bytes {
         let sa = a.get(i * 2..((i * 2 + 2).min(a.len())));
         let sb = b.get(i * 2..((i * 2 + 2).min(b.len())));
-        if sa.map(|s| s.to_ascii_lowercase()) != sb.map(|s| s.to_ascii_lowercase()) {
+        if !sa
+            .unwrap_or_default()
+            .eq_ignore_ascii_case(sb.unwrap_or_default())
+        {
             offsets.push(i);
         }
     }
@@ -634,8 +673,12 @@ mod tests {
         session.start_recording(1000, false);
 
         // Stage 1 (1000..2500ms): heartbeat / battery query noise
-        assert!(session.ingest_packet(raw_pkt("04000000000000000000000000000049", 1200)).is_none());
-        assert!(session.ingest_packet(raw_pkt("04000000000000000000000000000049", 2100)).is_none());
+        assert!(session
+            .ingest_packet(raw_pkt("04000000000000000000000000000049", 1200))
+            .is_none());
+        assert!(session
+            .ingest_packet(raw_pkt("04000000000000000000000000000049", 2100))
+            .is_none());
         assert_eq!(session.phase(), &SnifferPhase::SamplingBaseline);
 
         // Baseline completes at 2500ms
@@ -643,18 +686,29 @@ mod tests {
         assert_eq!(session.phase(), &SnifferPhase::WaitingForAction);
 
         // Noise packet during WaitingForAction is silently ignored
-        assert!(session.ingest_packet(raw_pkt("04000000000000000000000000000049", 2700)).is_none());
+        assert!(session
+            .ingest_packet(raw_pkt("04000000000000000000000000000049", 2700))
+            .is_none());
         assert_eq!(session.phase(), &SnifferPhase::WaitingForAction);
 
         // Stage 2: User clicks profile 2 at 3000ms -> starts 300ms window
-        assert!(session.ingest_packet(raw_pkt("0f00000001010000000000000000003c", 3000)).is_none());
+        assert!(session
+            .ingest_packet(raw_pkt("0f00000001010000000000000000003c", 3000))
+            .is_none());
         assert_eq!(session.phase(), &SnifferPhase::CapturingWindow);
 
+        let mut other_interface = raw_pkt("abcd", 3020);
+        other_interface.usage += 1;
+        session.ingest_packet(other_interface);
         // Secondary action packet 45ms later -> captured with delayMs = 45
-        assert!(session.ingest_packet(raw_pkt("0f00000002010000000000000000003b", 3045)).is_none());
+        assert!(session
+            .ingest_packet(raw_pkt("0f00000002010000000000000000003b", 3045))
+            .is_none());
 
         // Heartbeat inside 300ms window -> still filtered
-        assert!(session.ingest_packet(raw_pkt("04000000000000000000000000000049", 3150)).is_none());
+        assert!(session
+            .ingest_packet(raw_pkt("04000000000000000000000000000049", 3150))
+            .is_none());
 
         // UI readback flood at 4000ms (> 300ms after 3000ms) -> auto-finalizes and drops readback!
         let completed = session
@@ -706,6 +760,19 @@ mod tests {
         assert_eq!(ok.verdict, StabilityVerdict::StaticPerfect);
         assert!(ok.diffs.is_empty());
 
+        let mut changed = s2.clone();
+        changed.usage = "0x0003".into();
+        assert_eq!(
+            compare_recordings(&s1, &changed).verdict,
+            StabilityVerdict::DynamicMismatch
+        );
+        changed = s2;
+        changed.packets[0].delay_ms = 11;
+        assert_eq!(
+            compare_recordings(&s1, &changed).verdict,
+            StabilityVerdict::DynamicMismatch
+        );
+
         let s3 = make_seq("0f01000001010000000000000000003b");
         let bad = compare_recordings(&s1, &s3);
         assert_eq!(bad.verdict, StabilityVerdict::DynamicMismatch);
@@ -723,11 +790,23 @@ mod tests {
         assert!(snap.bridge_connected);
         assert!(snap.web_hid_available);
         assert_eq!(snap.recent_packets.len(), 1);
-        assert_eq!(snap.recent_packets[0].hex, "0f00000001020000000000000000003b");
+        assert_eq!(
+            snap.recent_packets[0].hex,
+            "0f00000001020000000000000000003b"
+        );
 
-        let selected = session.select_recent_packet(0).expect("should select packet");
+        session.ingest_packet(raw_pkt("abcd", 501));
+        let selected = session
+            .select_recent_packet(snap.recent_packets[0].id)
+            .expect("should select packet");
         assert_eq!(selected.packets.len(), 1);
+        assert_eq!(selected.packets[0].hex, snap.recent_packets[0].hex);
         assert_eq!(selected.vendor_id, "0x373b");
         assert_eq!(session.phase(), &SnifferPhase::Completed);
+        session.reset();
+        session.ingest_packet(raw_pkt("abcd", 502));
+        assert!(session
+            .select_recent_packet(snap.recent_packets[0].id)
+            .is_none());
     }
 }

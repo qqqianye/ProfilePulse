@@ -171,6 +171,7 @@ export interface StabilityDiffResult {
 }
 
 export interface RecentRawPacket {
+  id: number;
   vendorId: string;
   productId: string;
   productName: string;

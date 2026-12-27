@@ -292,7 +292,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 setDraft({
                   ...draft,
-                  fallbackDebounceMs: Math.max(0, Number(e.target.value) || 0),
+                  fallbackDebounceMs: Math.min(
+                    5000,
+                    Math.max(0, Math.trunc(Number(e.target.value) || 0))
+                  ),
                 })
               }
               onBlur={() => persist(draft)}

@@ -22,17 +22,13 @@ export const RulesView: React.FC<RulesViewProps> = ({
   const [pickerTarget, setPickerTarget] = useState<'primary' | 'extra' | null>(null);
   const [editingRule, setEditingRule] = useState<AppRule | null>(null);
   const [extraInput, setExtraInput] = useState('');
+  const bindableDevices = config.devices.filter((d) => Object.keys(d.actions).length > 0);
 
   const openNewRule = () => {
-    const defaultBinding: RuleBinding[] =
-      config.devices.length > 0
-        ? [
-            {
-              deviceId: config.devices[0].deviceId,
-              actionId: Object.keys(config.devices[0].actions)[0] ?? '',
-            },
-          ]
-        : [];
+    const firstDevice = bindableDevices[0];
+    const defaultBinding: RuleBinding[] = firstDevice
+      ? [{ deviceId: firstDevice.deviceId, actionId: Object.keys(firstDevice.actions)[0] }]
+      : [];
     setEditingRule({
       id: `rule_${Date.now()}`,
       name: '',
@@ -165,7 +161,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
     config.devices.find((d) => d.deviceId === deviceId)?.name ?? deviceId;
 
   const unboundDevices = editingRule
-    ? config.devices.filter(
+    ? bindableDevices.filter(
         (d) => !editingRule.bindings.some((b) => b.deviceId === d.deviceId)
       )
     : [];
@@ -181,7 +177,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
         </div>
         <button
           onClick={openNewRule}
-          disabled={config.devices.length === 0}
+          disabled={bindableDevices.length === 0}
           className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -202,6 +198,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
           <div className="space-y-2.5">
             {config.rules.map((rule) => {
               const isLocked = lockedRuleId === rule.id;
+              const needsBinding = rule.bindings.length === 0;
               const extraCount = rule.extraPatterns?.length ?? 0;
               const titleFilter = rule.windowTitleContains?.trim() ?? '';
               return (
@@ -239,6 +236,9 @@ export const RulesView: React.FC<RulesViewProps> = ({
                       )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
+                      {needsBinding && (
+                        <span className="text-[11px] text-slate-500">请编辑规则并添加设备动作</span>
+                      )}
                       {rule.bindings.map((b, idx) => (
                         <span
                           key={idx}
@@ -253,7 +253,8 @@ export const RulesView: React.FC<RulesViewProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => onSetLockedRule(isLocked ? null : rule.id)}
-                      className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ${
+                      disabled={needsBinding && !isLocked}
+                      className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 disabled:opacity-40 ${
                         isLocked
                           ? 'bg-blue-600 text-white ring-blue-600 hover:bg-blue-700'
                           : 'bg-white text-slate-700 ring-slate-300 hover:bg-slate-50'
@@ -274,7 +275,8 @@ export const RulesView: React.FC<RulesViewProps> = ({
                     </button>
                     <button
                       onClick={() => handleToggleRule(rule)}
-                      className={`rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ${
+                      disabled={needsBinding && !rule.enabled}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium ring-1 disabled:opacity-40 ${
                         rule.enabled
                           ? 'bg-emerald-50 text-emerald-700 ring-emerald-200 hover:bg-emerald-100'
                           : 'bg-slate-100 text-slate-600 ring-slate-200 hover:bg-slate-200'
@@ -458,7 +460,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
                   disabled={unboundDevices.length === 0}
                   className="text-xs text-blue-600 hover:text-blue-700 disabled:cursor-not-allowed disabled:text-slate-400"
                 >
-                  {unboundDevices.length > 0 ? '+ 添加其他设备' : '所有设备已绑定'}
+                  {unboundDevices.length > 0 ? '+ 添加设备动作' : '暂无可添加的设备动作'}
                 </button>
               </div>
 
@@ -469,7 +471,7 @@ export const RulesView: React.FC<RulesViewProps> = ({
                       .filter((_, i) => i !== idx)
                       .map((b) => b.deviceId)
                   );
-                  const selectableDevices = config.devices.filter(
+                  const selectableDevices = bindableDevices.filter(
                     (d) => d.deviceId === binding.deviceId || !otherBoundIds.has(d.deviceId)
                   );
                   const dev = config.devices.find((d) => d.deviceId === binding.deviceId);

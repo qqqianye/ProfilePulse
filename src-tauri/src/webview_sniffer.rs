@@ -3,7 +3,9 @@ use crate::sniffer::{CapturedRawPacket, SnifferBridgePing, WEBHID_HOOK_SCRIPT};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use url::{Host, Url};
 
 pub const SNIFFER_WINDOW_LABEL: &str = "sniffer";
@@ -33,7 +35,10 @@ fn is_allowed_sniffer_url(parsed: &Url) -> bool {
     }
 }
 
-fn sanitize_incoming_packet(mut pkt: CapturedRawPacket, server_now_ms: u64) -> Option<CapturedRawPacket> {
+fn sanitize_incoming_packet(
+    mut pkt: CapturedRawPacket,
+    server_now_ms: u64,
+) -> Option<CapturedRawPacket> {
     if !pkt.marker {
         return None;
     }
@@ -44,7 +49,11 @@ fn sanitize_incoming_packet(mut pkt: CapturedRawPacket, server_now_ms: u64) -> O
         return None;
     }
     if pkt.product_name.chars().count() > MAX_PRODUCT_NAME_CHARS {
-        pkt.product_name = pkt.product_name.chars().take(MAX_PRODUCT_NAME_CHARS).collect();
+        pkt.product_name = pkt
+            .product_name
+            .chars()
+            .take(MAX_PRODUCT_NAME_CHARS)
+            .collect();
     }
     // Always overwrite timestamp with Rust's own clock so untrusted pages cannot forge delay_ms.
     pkt.ts = server_now_ms;
@@ -66,7 +75,10 @@ pub async fn open_sniffer_window(
         );
     }
 
-    tracing::info!("Opening learning browser window for URL: {}", parsed.as_str());
+    tracing::info!(
+        "Opening learning browser window for host: {}",
+        parsed.host_str().unwrap_or_default()
+    );
 
     let my_gen = SNIFFER_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -82,17 +94,13 @@ pub async fn open_sniffer_window(
 
     runtime.sniffer.lock().unwrap().set_bridge_disconnected();
 
-    let window = WebviewWindowBuilder::new(
-        app,
-        SNIFFER_WINDOW_LABEL,
-        WebviewUrl::External(parsed),
-    )
-    .title("ProfilePulse - 网页驱动抓包")
-    .inner_size(1180.0, 780.0)
-    .center()
-    .initialization_script(WEBHID_HOOK_SCRIPT)
-    .build()
-    .map_err(|e| format!("无法打开网页抓包窗口: {e}"))?;
+    let window = WebviewWindowBuilder::new(app, SNIFFER_WINDOW_LABEL, WebviewUrl::External(parsed))
+        .title("ProfilePulse - 网页驱动抓包")
+        .inner_size(1180.0, 780.0)
+        .center()
+        .initialization_script(WEBHID_HOOK_SCRIPT)
+        .build()
+        .map_err(|e| format!("无法打开网页抓包窗口: {e}"))?;
 
     let app_for_events = app.clone();
     let rt_for_events = Arc::clone(&runtime);
@@ -109,7 +117,11 @@ pub async fn open_sniffer_window(
         WindowEvent::Destroyed => {
             tracing::info!("Learning browser window destroyed (gen={my_gen}).");
             if SNIFFER_GENERATION.load(Ordering::SeqCst) == my_gen {
-                rt_for_events.sniffer.lock().unwrap().set_bridge_disconnected();
+                rt_for_events
+                    .sniffer
+                    .lock()
+                    .unwrap()
+                    .set_bridge_disconnected();
                 let _ = app_for_events.emit("sniffer-updated", ());
             }
         }
@@ -156,9 +168,8 @@ pub(crate) fn handle_incoming_webmessage(
         .filter(|p| p.ping)
     {
         tracing::info!(
-            "Learning browser bridge connected (hasWebHid={}, url={})",
-            ping.has_web_hid,
-            ping.url
+            "Learning browser bridge connected (hasWebHid={})",
+            ping.has_web_hid
         );
         runtime
             .sniffer
@@ -176,7 +187,7 @@ pub(crate) fn handle_incoming_webmessage(
         return;
     };
 
-    tracing::info!(
+    tracing::debug!(
         "Captured WebHID packet: vid=0x{:04x} pid=0x{:04x} up=0x{:04x} u=0x{:04x} type={:?} id=0x{:02x} hex={}",
         pkt.vendor_id,
         pkt.product_id,
@@ -246,14 +257,28 @@ mod tests {
 
     #[test]
     fn sniffer_url_allowlist_permits_https_and_loopback_http_only() {
-        assert!(is_allowed_sniffer_url(&Url::parse("https://hub.atk.pro").unwrap()));
-        assert!(is_allowed_sniffer_url(&Url::parse("http://localhost:3000").unwrap()));
-        assert!(is_allowed_sniffer_url(&Url::parse("http://127.0.0.1:8080/driver").unwrap()));
-        assert!(is_allowed_sniffer_url(&Url::parse("http://[::1]:5173").unwrap()));
+        assert!(is_allowed_sniffer_url(
+            &Url::parse("https://hub.atk.pro").unwrap()
+        ));
+        assert!(is_allowed_sniffer_url(
+            &Url::parse("http://localhost:3000").unwrap()
+        ));
+        assert!(is_allowed_sniffer_url(
+            &Url::parse("http://127.0.0.1:8080/driver").unwrap()
+        ));
+        assert!(is_allowed_sniffer_url(
+            &Url::parse("http://[::1]:5173").unwrap()
+        ));
 
-        assert!(!is_allowed_sniffer_url(&Url::parse("http://example.com").unwrap()));
-        assert!(!is_allowed_sniffer_url(&Url::parse("file:///C:/Windows/win.ini").unwrap()));
-        assert!(!is_allowed_sniffer_url(&Url::parse("javascript:alert(1)").unwrap()));
+        assert!(!is_allowed_sniffer_url(
+            &Url::parse("http://example.com").unwrap()
+        ));
+        assert!(!is_allowed_sniffer_url(
+            &Url::parse("file:///C:/Windows/win.ini").unwrap()
+        ));
+        assert!(!is_allowed_sniffer_url(
+            &Url::parse("javascript:alert(1)").unwrap()
+        ));
     }
 
     #[test]
@@ -274,7 +299,10 @@ mod tests {
 
         let sanitized = sanitize_incoming_packet(base.clone(), 12_345).expect("valid packet");
         assert_eq!(sanitized.ts, 12_345);
-        assert_eq!(sanitized.product_name.chars().count(), MAX_PRODUCT_NAME_CHARS);
+        assert_eq!(
+            sanitized.product_name.chars().count(),
+            MAX_PRODUCT_NAME_CHARS
+        );
 
         let mut odd_hex = base.clone();
         odd_hex.hex = "0f0".into();

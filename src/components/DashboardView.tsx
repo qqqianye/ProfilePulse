@@ -16,7 +16,7 @@ import type { AppConfig, NavTab, RuntimeSnapshot } from '../types';
 interface DashboardViewProps {
   snapshot: RuntimeSnapshot;
   config: AppConfig;
-  onQuickTest: (deviceId: string, actionId: string) => void;
+  onRetryDeviceAction: (deviceId: string, actionId: string) => void;
   onSetLockedRule: (ruleId: string | null) => void;
   onNavigate: (tab: NavTab) => void;
 }
@@ -24,7 +24,7 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   snapshot,
   config,
-  onQuickTest,
+  onRetryDeviceAction,
   onSetLockedRule,
   onNavigate,
 }) => {
@@ -290,6 +290,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {config.devices.map((dev) => {
               const st = snapshot.deviceStates.find((s) => s.deviceId === dev.deviceId);
               const isPending = Boolean(st?.pendingAction);
+              const desiredAction = st?.desiredAction;
               return (
                 <div
                   key={dev.deviceId}
@@ -325,9 +326,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <span className="ml-2 text-slate-400">({st.lastTransport})</span>
                       )}
                     </span>
-                    {st?.desiredAction && (
+                    {desiredAction && (
                       <button
-                        onClick={() => onQuickTest(dev.deviceId, st.desiredAction!)}
+                        onClick={() => onRetryDeviceAction(dev.deviceId, desiredAction)}
                         className="text-blue-600 hover:text-blue-700"
                       >
                         重试

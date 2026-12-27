@@ -30,23 +30,29 @@ profilepulse/
   - `ProfilePulse.exe --uninstall-service`（需管理员权限）
 - **统一日志与导出**：所有关键运行状态、切换记录与错误信息统一写入 `%APPDATA%\ProfilePulse\logs\profilepulse.log`（限制单文件最大 1MB，最多保留 1 个），可在「系统设置」中一键导出到指定位置。
 
+## 配置与录制
+
+- 配置保存在 `%APPDATA%\ProfilePulse\config.json`。导入会替换当前配置，已有可读取配置会先备份为同目录的 `config.json.before-import.bak`。删除设备或动作后，失去全部绑定的规则自动停用。
+- 抓包只保留首包所属 HID 接口的有效报文。复录时检查接口、报文内容和相邻报文间隔，间隔相差超过 10 ms 会提示。保存同名动作需要确认覆盖。
+- 单包延迟上限 5000 ms，动作总延迟上限 10000 ms，回退延迟上限 5000 ms。设备页测试仅尝试发送一次，总览重试会按当前规则处理待补发动作。
+
 ## 从源码构建
 
 ### 环境要求
 
 - Node.js 20+
-- Rust 1.80+
+- Rust 1.97+（发布流程使用 stable MSVC 工具链，需安装 Visual Studio C++ 桌面开发工具与 Windows SDK）
 - Windows 10/11（需已安装 WebView2 Runtime，Win11 默认内置）
 
 ### 本地开发与打包
 
 ```bash
-npm install
+npm ci
 npm run build
-cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 ```
 
-编译完成后，可执行文件位于 `src-tauri/target/release/profilepulse.exe`，重命名为 `ProfilePulse.exe` 即可直接运行。
+MSVC 编译完成后，可执行文件位于 `src-tauri/target/release/profilepulse.exe`，重命名为 `ProfilePulse.exe` 即可直接运行。单文件发布与服务安装使用 MSVC 版本。若使用 Windows GNU 工具链进行本地调试，请保留同目录的 `WebView2Loader.dll`。
 
 ### 运行单元测试
 

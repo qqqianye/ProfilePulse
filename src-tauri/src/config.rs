@@ -1,10 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const LOCK_DEFAULT_RULE_ID: &str = "__default__";
+const MAX_PACKET_DELAY_MS: u64 = 5_000;
+const MAX_ACTION_DELAY_MS: u64 = 10_000;
+const MAX_FALLBACK_DEBOUNCE_MS: u64 = 5_000;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -16,6 +21,8 @@ pub enum ConfigError {
     InvalidHex(String, String),
     #[error("Unsupported schemaVersion {0}, expected <= {CONFIG_SCHEMA_VERSION}")]
     UnsupportedSchema(u32),
+    #[error("{0}")]
+    InvalidConfig(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,11 +44,65 @@ impl AppConfig {
                 self.schema_version, CONFIG_SCHEMA_VERSION
             ));
         }
-        for dev in &self.devices {
-            dev.validate()?;
+        if self.settings.fallback_debounce_ms > MAX_FALLBACK_DEBOUNCE_MS {
+            return Err(format!("回退延迟不能超过 {MAX_FALLBACK_DEBOUNCE_MS} ms"));
         }
-        Ok(())
+
+        let mut devices = BTreeMap::new();
+        for device in &self.devices {
+            device.validate()?;
+            if devices.insert(device.device_id.as_str(), device).is_some() {
+                return Err(format!("设备 ID「{}」重复", device.device_id));
+            }
+        }
+
+        let mut rule_ids = HashSet::new();
+        for rule in &self.rules {
+            if rule.id.trim().is_empty() || rule.id.trim() == LOCK_DEFAULT_RULE_ID {
+                return Err(format!("规则「{}」的 ID 为空或使用了保留值", rule.name));
+            }
+            if !rule_ids.insert(rule.id.as_str()) {
+                return Err(format!("规则 ID「{}」重复", rule.id));
+            }
+            if rule.name.trim().is_empty() || rule.pattern.trim().is_empty() {
+                return Err(format!("规则「{}」必须填写名称和匹配模式", rule.id));
+            }
+            if rule.enabled && rule.bindings.is_empty() {
+                return Err(format!(
+                    "启用的规则「{}」至少需要绑定一个设备动作",
+                    rule.name
+                ));
+            }
+            validate_bindings(&rule.bindings, &devices)
+                .map_err(|err| format!("规则「{}」：{err}", rule.name))?;
+        }
+
+        validate_bindings(&self.default_bindings, &devices)
+            .map_err(|err| format!("默认配置：{err}"))
     }
+}
+
+fn validate_bindings(
+    bindings: &[RuleBinding],
+    devices: &BTreeMap<&str, &DeviceConfig>,
+) -> Result<(), String> {
+    let mut bound_devices = HashSet::new();
+    for binding in bindings {
+        let device_id = binding.device_id.as_str();
+        let device = devices
+            .get(device_id)
+            .ok_or_else(|| format!("引用了不存在的设备「{device_id}」"))?;
+        if !device.actions.contains_key(&binding.action_id) {
+            return Err(format!(
+                "设备「{device_id}」没有动作「{}」",
+                binding.action_id
+            ));
+        }
+        if !bound_devices.insert(device_id) {
+            return Err(format!("设备「{device_id}」最多只能绑定一个动作"));
+        }
+    }
+    Ok(())
 }
 
 fn default_true() -> bool {
@@ -129,29 +190,23 @@ pub struct DeviceConfig {
 
 impl DeviceConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.device_id.trim().is_empty() {
-            return Err("设备 ID 不能为空".to_string());
+        if self.device_id.trim().is_empty() || self.device_id.trim() == "__new__" {
+            return Err("设备 ID 为空或使用了保留值".to_string());
         }
         if self.matchers.is_empty() {
             return Err(format!("设备「{}」至少需要配置 1 个 HID 匹配器", self.name));
         }
         for (idx, matcher) in self.matchers.iter().enumerate() {
-            matcher.validate().map_err(|e| {
-                format!("设备「{}」第 {} 个匹配器无效：{}", self.name, idx + 1, e)
-            })?;
+            matcher
+                .validate()
+                .map_err(|e| format!("设备「{}」第 {} 个匹配器无效：{}", self.name, idx + 1, e))?;
         }
         for (action_id, packets) in &self.actions {
-            for (p_idx, pkt) in packets.iter().enumerate() {
-                pkt.validate().map_err(|e| {
-                    format!(
-                        "设备「{}」动作「{}」第 {} 条报文无效：{}",
-                        self.name,
-                        action_id,
-                        p_idx + 1,
-                        e
-                    )
-                })?;
+            if action_id.trim().is_empty() {
+                return Err(format!("设备「{}」的动作名不能为空", self.name));
             }
+            validate_packets(packets)
+                .map_err(|err| format!("设备「{}」动作「{action_id}」：{err}", self.name))?;
         }
         Ok(())
     }
@@ -167,7 +222,18 @@ pub struct HidMatcher {
     pub usage: String,
 }
 
+pub type HidMatcherKey = (u16, u16, u16, u16);
+
 impl HidMatcher {
+    pub fn key(&self) -> Result<HidMatcherKey, ConfigError> {
+        Ok((
+            self.vid_u16()?,
+            self.pid_u16()?,
+            self.usage_page_u16()?,
+            self.usage_u16()?,
+        ))
+    }
+
     pub fn vid_u16(&self) -> Result<u16, ConfigError> {
         parse_hex_u16(&self.vid)
     }
@@ -227,8 +293,15 @@ impl HidPacket {
     pub fn validate(&self) -> Result<(), String> {
         self.report_id_u8()
             .map_err(|e| format!("Report ID 十六进制值无效 ({}): {e}", self.report_id))?;
-        self.payload_bytes()
+        let payload = self
+            .payload_bytes()
             .map_err(|e| format!("报文 Hex 数据无效: {e}"))?;
+        if payload.is_empty() {
+            return Err("报文 Hex 数据不能为空".to_string());
+        }
+        if self.delay_ms > MAX_PACKET_DELAY_MS {
+            return Err(format!("单条报文延迟不能超过 {MAX_PACKET_DELAY_MS} ms"));
+        }
         Ok(())
     }
 
@@ -241,6 +314,23 @@ impl HidPacket {
         buf.extend_from_slice(&payload);
         Ok(buf)
     }
+}
+
+pub fn validate_packets(packets: &[HidPacket]) -> Result<(), String> {
+    if packets.is_empty() {
+        return Err("待发送报文列表不能为空".to_string());
+    }
+    let mut total_delay = 0;
+    for (idx, packet) in packets.iter().enumerate() {
+        packet
+            .validate()
+            .map_err(|err| format!("第 {} 条报文无效：{err}", idx + 1))?;
+        total_delay += packet.delay_ms;
+        if total_delay > MAX_ACTION_DELAY_MS {
+            return Err(format!("动作报文总延迟不能超过 {MAX_ACTION_DELAY_MS} ms"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -346,7 +436,10 @@ pub fn default_config_path() -> PathBuf {
 pub fn merge_missing_case_insensitive(target: &mut Vec<String>, defaults: Vec<String>) -> usize {
     let mut added = 0;
     for item in defaults {
-        if !target.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+        if !target
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&item))
+        {
             target.push(item);
             added += 1;
         }
@@ -355,26 +448,68 @@ pub fn merge_missing_case_insensitive(target: &mut Vec<String>, defaults: Vec<St
 }
 
 pub fn load_config_from_path(path: &Path) -> Result<AppConfig, ConfigError> {
-    if !path.exists() {
-        return Ok(AppConfig::default());
-    }
-    let raw = fs::read_to_string(path)?;
-    let cfg: AppConfig = serde_json::from_str(&raw)?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(AppConfig::default()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut cfg: AppConfig = serde_json::from_str(&raw)?;
     if cfg.schema_version > CONFIG_SCHEMA_VERSION {
         return Err(ConfigError::UnsupportedSchema(cfg.schema_version));
+    }
+    // 旧版删除设备可能留下空规则，保留条件并停用规则，待用户重新绑定。
+    for rule in &mut cfg.rules {
+        if rule.enabled && rule.bindings.is_empty() {
+            rule.enabled = false;
+        }
+    }
+    cfg.settings.fallback_debounce_ms = cfg
+        .settings
+        .fallback_debounce_ms
+        .min(MAX_FALLBACK_DEBOUNCE_MS);
+    if let Err(err) = cfg.validate() {
+        tracing::warn!(?path, "现有配置需要修正才能保存：{err}");
     }
     Ok(cfg)
 }
 
 pub fn save_config_to_path(path: &Path, cfg: &AppConfig) -> Result<(), ConfigError> {
+    cfg.validate().map_err(ConfigError::InvalidConfig)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = path.with_extension("json.tmp");
-    let serialized = serde_json::to_string_pretty(cfg)?;
-    fs::write(&tmp_path, serialized)?;
-    fs::rename(&tmp_path, path)?;
+    let serialized = serde_json::to_vec_pretty(cfg)?;
+    write_config_atomically(path, &serialized)?;
     Ok(())
+}
+
+pub fn backup_config_before_import(path: &Path) -> Result<(), String> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("读取导入前的配置失败：{err}")),
+    };
+    // 保留可读取配置的原字节，已有备份也可用于当前文件损坏时恢复。
+    if serde_json::from_slice::<AppConfig>(&raw).is_err() {
+        return Ok(());
+    }
+    let backup_path = path.with_file_name("config.json.before-import.bak");
+    write_config_atomically(&backup_path, &raw)
+        .map_err(|err| format!("写入导入前的配置备份失败：{err}"))
+}
+
+fn write_config_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp_path = path.as_os_str().to_os_string();
+    tmp_path.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_path);
+    let mut tmp = fs::File::create_new(&tmp_path)?;
+    let result = tmp.write_all(bytes).and_then(|()| tmp.sync_all());
+    drop(tmp);
+    let result = result.and_then(|()| fs::rename(&tmp_path, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -429,6 +564,18 @@ mod tests {
         save_config_to_path(&path, &cfg).unwrap();
         let loaded = load_config_from_path(&path).unwrap();
         assert_eq!(cfg, loaded);
+        backup_config_before_import(&path).unwrap();
+        cfg.rules[0].bindings[0].action_id = "已删除".into();
+        assert!(save_config_to_path(&path, &cfg).is_err());
+        assert_eq!(load_config_from_path(&path).unwrap(), loaded);
+        save_config_to_path(&path, &AppConfig::default()).unwrap();
+        let backup = dir.join("config.json.before-import.bak");
+        assert_eq!(load_config_from_path(&backup).unwrap(), loaded);
+        backup_config_before_import(&path).unwrap();
+        assert_eq!(
+            load_config_from_path(&backup).unwrap(),
+            AppConfig::default()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

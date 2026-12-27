@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -26,60 +26,100 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onConfigChange,
   onToast,
 }) => {
-  const [draftDevices, setDraftDevices] = useState<DeviceConfig[]>(config.devices);
+  const [deviceDrafts, setDeviceDrafts] = useState(() => new Map<string, DeviceConfig>());
+  const [changingDevices, setChangingDevices] = useState(() => new Set<string>());
   const [showSniffer, setShowSniffer] = useState(false);
   const [expandedAction, setExpandedAction] = useState<string | null>(null);
   const [jsonModal, setJsonModal] = useState<{ mode: 'import' | 'export'; text: string } | null>(
     null
   );
+  const [importing, setImporting] = useState(false);
+  const latestConfig = useRef(config);
+  const pendingConfigWrite = useRef(Promise.resolve());
+  const draftDevices = config.devices.map((dev) => deviceDrafts.get(dev.deviceId) ?? dev);
 
   useEffect(() => {
-    setDraftDevices(config.devices);
-  }, [config.devices]);
+    latestConfig.current = config;
+  }, [config]);
 
-  const handleSaveDevice = async (device: DeviceConfig) => {
-    try {
-      const cfg = await api.upsertDevice(device);
+  const writeConfig = (write: (current: AppConfig) => Promise<AppConfig>) => {
+    // 按提交顺序应用配置回包，避免较早的保存覆盖后续操作。
+    const request = pendingConfigWrite.current.then(async () => {
+      const cfg = await write(latestConfig.current);
+      latestConfig.current = cfg;
       onConfigChange(cfg);
-    } catch (e) {
-      onToast(String(e), true);
-    }
+    });
+    pendingConfigWrite.current = request.catch(() => {});
+    return request;
+  };
+
+  const clearDeviceDraft = (deviceId: string, savedDraft?: DeviceConfig) => {
+    setDeviceDrafts((current) => {
+      // 保存期间仍可输入，只清掉本次提交的草稿。
+      if (!current.has(deviceId) || (savedDraft && current.get(deviceId) !== savedDraft)) {
+        return current;
+      }
+      const next = new Map(current);
+      next.delete(deviceId);
+      return next;
+    });
+  };
+
+  const handleSaveDevice = async (device: DeviceConfig, draft = device) => {
+    await writeConfig(() => api.upsertDevice(device));
+    clearDeviceDraft(device.deviceId, draft);
   };
 
   const handleUpdateDefaultBinding = async (deviceId: string, actionId: string) => {
-    const others = config.defaultBindings.filter((b) => b.deviceId !== deviceId);
-    const next = actionId ? [...others, { deviceId, actionId }] : others;
     try {
-      const cfg = await api.updateDefaultBindings(next);
-      onConfigChange(cfg);
+      await writeConfig((current) => {
+        const others = current.defaultBindings.filter((b) => b.deviceId !== deviceId);
+        return api.updateDefaultBindings(actionId ? [...others, { deviceId, actionId }] : others);
+      });
       onToast('默认配置已更新');
     } catch (e) {
       onToast(String(e), true);
     }
   };
 
-  const updateLocalDevice = (deviceId: string, updater: (dev: DeviceConfig) => DeviceConfig) => {
-    setDraftDevices((prev) => prev.map((d) => (d.deviceId === deviceId ? updater(d) : d)));
+  const updateLocalDevice = (device: DeviceConfig) => {
+    setDeviceDrafts((current) => new Map(current).set(device.deviceId, device));
   };
 
   const commitDevice = (deviceId: string) => {
-    const target = draftDevices.find((d) => d.deviceId === deviceId);
+    const target = deviceDrafts.get(deviceId);
     if (target) {
-      void handleSaveDevice(target);
+      void handleSaveDevice(target).catch((e) => onToast(String(e), true));
     }
   };
 
-  const handleDeleteDevice = async (deviceId: string) => {
+  const changeDeviceStructure = async (deviceId: string, change: () => Promise<void>) => {
+    setChangingDevices((current) => new Set(current).add(deviceId));
     try {
-      const cfg = await api.deleteDevice(deviceId);
-      onConfigChange(cfg);
-      onToast(`已删除设备 ${deviceId}`);
+      await change();
     } catch (e) {
       onToast(String(e), true);
+    } finally {
+      setChangingDevices((current) => {
+        const next = new Set(current);
+        next.delete(deviceId);
+        return next;
+      });
     }
   };
 
-  const handleAddMatcher = async (dev: DeviceConfig) => {
+  const handleDeleteDevice = (dev: DeviceConfig) => {
+    if (!window.confirm(`删除设备「${dev.name}」及其动作？相关绑定会一并移除，失去全部绑定的规则将停用。`)) {
+      return;
+    }
+    return changeDeviceStructure(dev.deviceId, async () => {
+      await writeConfig(() => api.deleteDevice(dev.deviceId));
+      clearDeviceDraft(dev.deviceId);
+      onToast(`已删除设备「${dev.name}」`);
+    });
+  };
+
+  const handleAddMatcher = (dev: DeviceConfig) => {
     const next: DeviceConfig = {
       ...dev,
       matchers: [
@@ -93,57 +133,55 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         },
       ],
     };
-    await handleSaveDevice(next);
+    return changeDeviceStructure(dev.deviceId, () => handleSaveDevice(next, dev));
   };
 
   const handleDraftMatcherChange = (
-    deviceId: string,
+    dev: DeviceConfig,
     idx: number,
     patch: Partial<HidMatcher>
   ) => {
-    updateLocalDevice(deviceId, (dev) => ({
+    updateLocalDevice({
       ...dev,
       matchers: dev.matchers.map((m, i) => (i === idx ? { ...m, ...patch } : m)),
-    }));
+    });
   };
 
-  const handleRemoveMatcher = async (dev: DeviceConfig, idx: number) => {
+  const handleRemoveMatcher = (dev: DeviceConfig, idx: number) => {
     const matchers = dev.matchers.filter((_, i) => i !== idx);
-    await handleSaveDevice({ ...dev, matchers });
+    return changeDeviceStructure(dev.deviceId, () => handleSaveDevice({ ...dev, matchers }, dev));
   };
 
   const handleDraftPacketChange = (
-    deviceId: string,
+    dev: DeviceConfig,
     actionId: string,
     pIdx: number,
     patch: Partial<HidPacket>,
     commitImmediately = false
   ) => {
-    let updatedTarget: DeviceConfig | null = null;
-    setDraftDevices((prev) =>
-      prev.map((dev) => {
-        if (dev.deviceId !== deviceId) return dev;
-        const packets = dev.actions[actionId] ?? [];
-        const copy = packets.map((p, i) => (i === pIdx ? { ...p, ...patch } : p));
-        const nextDev = { ...dev, actions: { ...dev.actions, [actionId]: copy } };
-        updatedTarget = nextDev;
-        return nextDev;
-      })
-    );
-    if (commitImmediately && updatedTarget) {
-      void handleSaveDevice(updatedTarget);
+    const packets = dev.actions[actionId].map((p, i) => (i === pIdx ? { ...p, ...patch } : p));
+    const next = { ...dev, actions: { ...dev.actions, [actionId]: packets } };
+    updateLocalDevice(next);
+    if (commitImmediately) {
+      void handleSaveDevice(next).catch((e) => onToast(String(e), true));
     }
   };
 
-  const handleDeleteAction = async (dev: DeviceConfig, actionId: string) => {
+  const handleDeleteAction = (dev: DeviceConfig, actionId: string) => {
+    if (!window.confirm(`删除动作「${actionId}」？相关绑定会一并移除，失去全部绑定的规则将停用。`)) {
+      return;
+    }
     const nextActions = { ...dev.actions };
     delete nextActions[actionId];
-    await handleSaveDevice({ ...dev, actions: nextActions });
-    onToast(`已删除动作 ${actionId}`);
+    return changeDeviceStructure(dev.deviceId, async () => {
+      await handleSaveDevice({ ...dev, actions: nextActions }, dev);
+      onToast(`已删除动作「${actionId}」`);
+    });
   };
 
   const handleTestAction = async (deviceId: string, actionId: string) => {
     try {
+      await pendingConfigWrite.current;
       const res = await api.testDeviceAction(deviceId, actionId);
       onToast(res);
     } catch (e) {
@@ -162,13 +200,16 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   const handleConfirmImportJson = async () => {
     if (!jsonModal) return;
+    setImporting(true);
     try {
-      const cfg = await api.importConfigJson(jsonModal.text);
-      onConfigChange(cfg);
+      await writeConfig(() => api.importConfigJson(jsonModal.text));
+      setDeviceDrafts(new Map());
       setJsonModal(null);
       onToast('配置 JSON 导入成功');
     } catch (e) {
       onToast(String(e), true);
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -204,7 +245,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => setShowSniffer(true)}
-            className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700"
+            disabled={changingDevices.size > 0}
+            className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
           >
             <Radio className="h-3.5 w-3.5" />
             抓包录制动作
@@ -245,9 +287,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               config.defaultBindings.find((b) => b.deviceId === dev.deviceId)?.actionId ?? '';
 
             return (
-              <div
+              <fieldset
                 key={dev.deviceId}
-                className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm"
+                disabled={changingDevices.has(dev.deviceId)}
+                className="min-w-0 space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm disabled:opacity-60"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
                   <div className="flex items-center gap-2.5">
@@ -263,7 +306,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                   </div>
 
                   <button
-                    onClick={() => handleDeleteDevice(dev.deviceId)}
+                    onClick={() => handleDeleteDevice(dev)}
                     className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                     title="删除设备"
                   >
@@ -318,7 +361,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         <input
                           value={m.transport}
                           onChange={(e) =>
-                            handleDraftMatcherChange(dev.deviceId, idx, {
+                            handleDraftMatcherChange(dev, idx, {
                               transport: e.target.value,
                             })
                           }
@@ -330,7 +373,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         <input
                           value={m.vid}
                           onChange={(e) =>
-                            handleDraftMatcherChange(dev.deviceId, idx, { vid: e.target.value })
+                            handleDraftMatcherChange(dev, idx, { vid: e.target.value })
                           }
                           onBlur={() => commitDevice(dev.deviceId)}
                           onKeyDown={handleInputKeyDown}
@@ -340,7 +383,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         <input
                           value={m.pid}
                           onChange={(e) =>
-                            handleDraftMatcherChange(dev.deviceId, idx, { pid: e.target.value })
+                            handleDraftMatcherChange(dev, idx, { pid: e.target.value })
                           }
                           onBlur={() => commitDevice(dev.deviceId)}
                           onKeyDown={handleInputKeyDown}
@@ -350,7 +393,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         <input
                           value={m.usagePage}
                           onChange={(e) =>
-                            handleDraftMatcherChange(dev.deviceId, idx, {
+                            handleDraftMatcherChange(dev, idx, {
                               usagePage: e.target.value,
                             })
                           }
@@ -362,7 +405,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         <input
                           value={m.usage}
                           onChange={(e) =>
-                            handleDraftMatcherChange(dev.deviceId, idx, { usage: e.target.value })
+                            handleDraftMatcherChange(dev, idx, { usage: e.target.value })
                           }
                           onBlur={() => commitDevice(dev.deviceId)}
                           onKeyDown={handleInputKeyDown}
@@ -435,7 +478,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                     value={pkt.type}
                                     onChange={(e) =>
                                       handleDraftPacketChange(
-                                        dev.deviceId,
+                                        dev,
                                         actionId,
                                         pIdx,
                                         { type: e.target.value as 'output' | 'feature' },
@@ -450,7 +493,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                   <input
                                     value={pkt.reportId}
                                     onChange={(e) =>
-                                      handleDraftPacketChange(dev.deviceId, actionId, pIdx, {
+                                      handleDraftPacketChange(dev, actionId, pIdx, {
                                         reportId: e.target.value,
                                       })
                                     }
@@ -462,7 +505,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                   <input
                                     value={pkt.hex}
                                     onChange={(e) =>
-                                      handleDraftPacketChange(dev.deviceId, actionId, pIdx, {
+                                      handleDraftPacketChange(dev, actionId, pIdx, {
                                         hex: e.target.value,
                                       })
                                     }
@@ -473,10 +516,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                                   <input
                                     type="number"
                                     min={0}
+                                    max={5000}
                                     value={pkt.delayMs}
                                     onChange={(e) =>
-                                      handleDraftPacketChange(dev.deviceId, actionId, pIdx, {
-                                        delayMs: Number(e.target.value) || 0,
+                                      handleDraftPacketChange(dev, actionId, pIdx, {
+                                        delayMs: Math.min(
+                                          5000,
+                                          Math.max(0, Math.trunc(Number(e.target.value) || 0))
+                                        ),
                                       })
                                     }
                                     onBlur={() => commitDevice(dev.deviceId)}
@@ -493,7 +540,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     })}
                   </div>
                 </div>
-              </div>
+              </fieldset>
             );
           })}
         </div>
@@ -501,9 +548,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
       {showSniffer && (
         <SnifferWizardModal
-          devices={config.devices}
+          devices={draftDevices}
           onClose={() => setShowSniffer(false)}
-          onSaveDevice={handleSaveDevice}
+          onSaveDevice={(device) => handleSaveDevice(device, deviceDrafts.get(device.deviceId))}
           onToast={onToast}
         />
       )}
@@ -514,9 +561,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <div className="text-sm font-semibold text-slate-900">
               {jsonModal.mode === 'export' ? '导出配置 JSON' : '导入配置 JSON'}
             </div>
+            {jsonModal.mode === 'import' && (
+              <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                导入将替换当前的设备、动作、规则与设置，并在替换前自动备份当前配置。
+              </p>
+            )}
             <textarea
               rows={14}
               value={jsonModal.text}
+              disabled={importing}
               readOnly={jsonModal.mode === 'export'}
               onChange={(e) => setJsonModal({ ...jsonModal, text: e.target.value })}
               placeholder="在此粘贴配置 JSON 内容..."
@@ -525,7 +578,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <div className="flex justify-end gap-2">
               <button
                 onClick={() => setJsonModal(null)}
-                className="rounded-lg px-3.5 py-2 text-xs text-slate-600 hover:bg-slate-100"
+                disabled={importing}
+                className="rounded-lg px-3.5 py-2 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-40"
               >
                 关闭
               </button>
@@ -539,9 +593,10 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
               ) : (
                 <button
                   onClick={handleConfirmImportJson}
-                  className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
+                  disabled={importing}
+                  className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
                 >
-                  确认导入
+                  {importing ? '正在导入…' : '确认备份并替换配置'}
                 </button>
               )}
             </div>
