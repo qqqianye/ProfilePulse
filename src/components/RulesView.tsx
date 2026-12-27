@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AppWindow, Lock, Plus, Trash2, Unlock } from 'lucide-react';
+import { AppWindow, Lock, Plus, Trash2, Unlock, X } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AppConfig, AppRule, MatchType, RuleBinding } from '../types';
 import { ProcessPickerModal } from './ProcessPickerModal';
@@ -19,9 +19,9 @@ export const RulesView: React.FC<RulesViewProps> = ({
   onConfigChange,
   onToast,
 }) => {
-  const [showPicker, setShowPicker] = useState(false);
+  const [pickerTarget, setPickerTarget] = useState<'primary' | 'extra' | null>(null);
   const [editingRule, setEditingRule] = useState<AppRule | null>(null);
-  const [extraPatternsText, setExtraPatternsText] = useState('');
+  const [extraInput, setExtraInput] = useState('');
 
   const openNewRule = () => {
     const defaultBinding: RuleBinding[] =
@@ -43,16 +43,43 @@ export const RulesView: React.FC<RulesViewProps> = ({
       enabled: true,
       bindings: defaultBinding,
     });
-    setExtraPatternsText('');
+    setExtraInput('');
   };
 
   const openEditRule = (rule: AppRule) => {
     setEditingRule({
       ...rule,
-      extraPatterns: rule.extraPatterns ?? [],
+      extraPatterns: [...(rule.extraPatterns ?? [])],
       windowTitleContains: rule.windowTitleContains ?? '',
     });
-    setExtraPatternsText((rule.extraPatterns ?? []).join('\n'));
+    setExtraInput('');
+  };
+
+  const appendExtraPattern = (raw: string) => {
+    if (!editingRule) return;
+    const val = raw.trim();
+    if (!val) return;
+    const current = editingRule.extraPatterns ?? [];
+    const dup =
+      editingRule.pattern.trim().toLowerCase() === val.toLowerCase() ||
+      current.some((item) => item.toLowerCase() === val.toLowerCase());
+    if (dup) {
+      setExtraInput('');
+      return;
+    }
+    setEditingRule({
+      ...editingRule,
+      extraPatterns: [...current, val],
+    });
+    setExtraInput('');
+  };
+
+  const removeExtraPattern = (target: string) => {
+    if (!editingRule) return;
+    setEditingRule({
+      ...editingRule,
+      extraPatterns: (editingRule.extraPatterns ?? []).filter((item) => item !== target),
+    });
   };
 
   const handleSaveRule = async () => {
@@ -75,22 +102,30 @@ export const RulesView: React.FC<RulesViewProps> = ({
       seenDevices.add(b.deviceId);
     }
 
-    const parsedExtras = extraPatternsText
-      .split(/\r?\n/)
+    const baseExtras = (editingRule.extraPatterns ?? [])
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
+    const pendingExtra = extraInput.trim();
+    if (
+      pendingExtra &&
+      editingRule.pattern.trim().toLowerCase() !== pendingExtra.toLowerCase() &&
+      !baseExtras.some((item) => item.toLowerCase() === pendingExtra.toLowerCase())
+    ) {
+      baseExtras.push(pendingExtra);
+    }
 
     try {
       const cfg = await api.upsertRule({
         ...editingRule,
         name: editingRule.name.trim(),
         pattern: editingRule.pattern.trim(),
-        extraPatterns: parsedExtras,
+        extraPatterns: baseExtras,
         windowTitleContains: (editingRule.windowTitleContains ?? '').trim(),
         bindings: cleanBindings,
       });
       onConfigChange(cfg);
       setEditingRule(null);
+      setExtraInput('');
       onToast('规则已保存');
     } catch (e) {
       onToast(String(e), true);
@@ -303,8 +338,8 @@ export const RulesView: React.FC<RulesViewProps> = ({
                   className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
                 />
                 <button
-                  onClick={() => setShowPicker(true)}
-                  className="flex items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-200"
+                  onClick={() => setPickerTarget('primary')}
+                  className="flex shrink-0 items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-200"
                 >
                   <AppWindow className="h-3.5 w-3.5" />
                   从运行中选择
@@ -312,39 +347,80 @@ export const RulesView: React.FC<RulesViewProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs text-slate-600">
-                  附加进程 / 路径（可选，每行一个）
-                </label>
-                <textarea
-                  rows={2}
-                  value={extraPatternsText}
-                  onChange={(e) => setExtraPatternsText(e.target.value)}
+            {/* Extra Processes - full width row with chips + single-line input + picker */}
+            <div className="space-y-2">
+              <label className="block text-xs text-slate-600">
+                附加进程 / 路径（可选，供启动器与主程序共用同一规则）
+              </label>
+
+              {(editingRule.extraPatterns?.length ?? 0) > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {editingRule.extraPatterns?.map((item) => (
+                    <span
+                      key={item}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-700 ring-1 ring-slate-200"
+                    >
+                      <span className="max-w-xs truncate">{item}</span>
+                      <button
+                        onClick={() => removeExtraPattern(item)}
+                        className="text-slate-400 hover:text-rose-600"
+                        title="移除"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <input
+                  value={extraInput}
+                  onChange={(e) => setExtraInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      appendExtraPattern(extraInput);
+                    }
+                  }}
                   placeholder={
                     editingRule.matchType === 'processName'
-                      ? '例如启动器与主程序共用规则：\napp-win64.exe'
-                      : '每行输入一个完整路径'
+                      ? '输入附加进程名后回车或点添加，例如 app-win64.exe'
+                      : '输入附加完整路径后回车或点添加'
                   }
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-500"
                 />
+                <button
+                  onClick={() => appendExtraPattern(extraInput)}
+                  className="flex shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-200"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  添加
+                </button>
+                <button
+                  onClick={() => setPickerTarget('extra')}
+                  className="flex shrink-0 items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-200"
+                >
+                  <AppWindow className="h-3.5 w-3.5" />
+                  从运行中选择
+                </button>
               </div>
-              <div>
-                <label className="mb-1 block text-xs text-slate-600">
-                  窗口标题包含（可选）
-                </label>
-                <input
-                  value={editingRule.windowTitleContains ?? ''}
-                  onChange={(e) =>
-                    setEditingRule({ ...editingRule, windowTitleContains: e.target.value })
-                  }
-                  placeholder="留空则匹配该进程的所有窗口"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500"
-                />
-                <p className="mt-1 text-[11px] text-slate-400">
-                  填写后仅当窗口标题包含该关键词时触发，优先级高于普通规则
-                </p>
-              </div>
+            </div>
+
+            {/* Window Title Filter - separate full width row */}
+            <div>
+              <label className="mb-1 block text-xs text-slate-600">窗口标题包含（可选）</label>
+              <input
+                value={editingRule.windowTitleContains ?? ''}
+                onChange={(e) =>
+                  setEditingRule({ ...editingRule, windowTitleContains: e.target.value })
+                }
+                placeholder="留空则匹配该进程的所有窗口"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                填写后仅当窗口标题包含该关键词时触发，匹配优先级高于未限标题的普通规则
+              </p>
             </div>
 
             <div className="space-y-2">
@@ -441,7 +517,10 @@ export const RulesView: React.FC<RulesViewProps> = ({
 
             <div className="flex justify-end gap-2 pt-2">
               <button
-                onClick={() => setEditingRule(null)}
+                onClick={() => {
+                  setEditingRule(null);
+                  setExtraInput('');
+                }}
                 className="rounded-lg px-3.5 py-2 text-xs text-slate-600 hover:bg-slate-100"
               >
                 取消
@@ -457,16 +536,21 @@ export const RulesView: React.FC<RulesViewProps> = ({
         </div>
       )}
 
-      {showPicker && editingRule && (
+      {pickerTarget && editingRule && (
         <ProcessPickerModal
-          onClose={() => setShowPicker(false)}
+          onClose={() => setPickerTarget(null)}
           onSelect={(app) => {
-            setEditingRule({
-              ...editingRule,
-              name: editingRule.name || app.processName.replace(/\.exe$/i, ''),
-              pattern: editingRule.matchType === 'fullPath' ? app.exePath : app.processName,
-            });
-            setShowPicker(false);
+            const value = editingRule.matchType === 'fullPath' ? app.exePath : app.processName;
+            if (pickerTarget === 'primary') {
+              setEditingRule({
+                ...editingRule,
+                name: editingRule.name || app.processName.replace(/\.exe$/i, ''),
+                pattern: value,
+              });
+            } else {
+              appendExtraPattern(value);
+            }
+            setPickerTarget(null);
           }}
         />
       )}

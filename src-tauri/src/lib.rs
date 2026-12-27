@@ -22,6 +22,13 @@ use tauri_plugin_autostart::MacosLauncher;
 const MAIN_WINDOW_LABEL: &str = "main";
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 
+pub fn request_app_exit(app: &AppHandle, runtime: &CoreRuntime) {
+    ALLOW_EXIT.store(true, Ordering::SeqCst);
+    runtime.foreground_watcher.stop();
+    runtime.wake_monitor.stop();
+    app.exit(0);
+}
+
 #[cfg(target_os = "windows")]
 fn show_dialog(title: &str, message: &str, is_error: bool) {
     use std::ffi::OsStr;
@@ -196,6 +203,7 @@ pub fn run() {
             commands::get_config,
             commands::set_paused,
             commands::set_locked_rule,
+            commands::quit_app,
             commands::clear_logs,
             commands::get_log_file_path,
             commands::export_logs_to_path,
@@ -255,10 +263,7 @@ pub fn run() {
                     }
                     "quit" => {
                         tracing::info!("User selected Quit from tray menu.");
-                        ALLOW_EXIT.store(true, Ordering::SeqCst);
-                        rt_menu.foreground_watcher.stop();
-                        rt_menu.wake_monitor.stop();
-                        app.exit(0);
+                        request_app_exit(app, &rt_menu);
                     }
                     _ => {}
                 })

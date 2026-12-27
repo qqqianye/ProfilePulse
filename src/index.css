@@ -12,24 +12,34 @@
     overflow: hidden;
     background-color: #f8fafc;
     color: #0f172a;
-    user-select: none;
-    -webkit-user-select: none;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   }
+}
 
-  input,
-  textarea,
-  code,
-  pre,
-  .select-text {
-    user-select: text;
-    -webkit-user-select: text;
-  }
+/* Unlayered selection rules so Windows WebView2 cannot override text highlight contrast */
+html,
+body,
+#root {
+  user-select: none;
+  -webkit-user-select: none;
+}
 
-  ::selection {
-    background-color: #2563eb;
-    color: #ffffff;
-  }
+input,
+textarea,
+code,
+pre,
+.select-text {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+::selection,
+*::selection,
+input::selection,
+textarea::selection {
+  background-color: #1d4ed8 !important;
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
 }
 
 /* Subtle light scrollbars */

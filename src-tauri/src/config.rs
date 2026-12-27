@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -281,14 +281,37 @@ pub fn default_config_path() -> PathBuf {
     default_config_dir().join("config.json")
 }
 
+fn merge_missing_case_insensitive(target: &mut Vec<String>, defaults: Vec<String>) -> bool {
+    let mut changed = false;
+    for item in defaults {
+        if !target.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+            target.push(item);
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn load_config_from_path(path: &Path) -> Result<AppConfig, ConfigError> {
     if !path.exists() {
         return Ok(AppConfig::default());
     }
     let raw = fs::read_to_string(path)?;
-    let cfg: AppConfig = serde_json::from_str(&raw)?;
+    let mut cfg: AppConfig = serde_json::from_str(&raw)?;
     if cfg.schema_version > CONFIG_SCHEMA_VERSION {
         return Err(ConfigError::UnsupportedSchema(cfg.schema_version));
+    }
+    if cfg.schema_version < CONFIG_SCHEMA_VERSION {
+        let _ = merge_missing_case_insensitive(
+            &mut cfg.settings.ignored_processes,
+            default_ignored_processes(),
+        );
+        let _ = merge_missing_case_insensitive(
+            &mut cfg.settings.conflicting_processes,
+            default_conflicting_processes(),
+        );
+        cfg.schema_version = CONFIG_SCHEMA_VERSION;
+        let _ = save_config_to_path(path, &cfg);
     }
     Ok(cfg)
 }
@@ -374,5 +397,22 @@ mod tests {
         assert!(parse_hex_bytes("abc").is_err());
         assert!(parse_hex_bytes("zz").is_err());
         assert!(parse_hex_u16("0xgggg").is_err());
+    }
+
+    #[test]
+    fn schema_v1_migrates_new_default_ignored_processes() {
+        let dir = std::env::temp_dir().join(format!("profilepulse_mig_{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut old_cfg = AppConfig::default();
+        old_cfg.schema_version = 1;
+        old_cfg.settings.ignored_processes = vec!["explorer.exe".into(), "custom_tool.exe".into()];
+        save_config_to_path(&path, &old_cfg).unwrap();
+
+        let migrated = load_config_from_path(&path).unwrap();
+        assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(migrated.settings.ignored_processes.iter().any(|p| p == "custom_tool.exe"));
+        assert!(migrated.settings.ignored_processes.iter().any(|p| p == "NVIDIAShare.exe"));
+        assert!(migrated.settings.ignored_processes.iter().any(|p| p == "GameBar.exe"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

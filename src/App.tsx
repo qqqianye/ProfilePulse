@@ -10,7 +10,7 @@ import { api } from './lib/api';
 import type { AppConfig, NavTab, RuntimeSnapshot } from './types';
 
 const EMPTY_CONFIG: AppConfig = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   settings: {
     fallbackDebounceMs: 120,
     ignoredProcesses: [
@@ -116,6 +116,14 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleQuitApp = async () => {
+    try {
+      await api.quitApp();
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  };
+
   const handleSetLockedRule = async (ruleId: string | null) => {
     try {
       const next = await api.setLockedRule(ruleId);
@@ -170,6 +178,7 @@ export const App: React.FC = () => {
         onSelectTab={setActiveTab}
         paused={snapshot.paused}
         onTogglePause={handleTogglePause}
+        onQuitApp={handleQuitApp}
         deviceCount={config.devices.length}
         ruleCount={config.rules.length}
       />

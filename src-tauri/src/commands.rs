@@ -53,6 +53,12 @@ pub fn set_locked_rule(
 }
 
 #[tauri::command]
+pub fn quit_app(app: AppHandle, runtime: State<'_, Arc<CoreRuntime>>) {
+    tracing::info!("User clicked Quit in main window.");
+    crate::request_app_exit(&app, runtime.inner());
+}
+
+#[tauri::command]
 pub fn clear_logs(app: AppHandle, runtime: State<'_, Arc<CoreRuntime>>) {
     tracing::info!("Switch log ring buffer cleared by user.");
     runtime.logs.lock().unwrap().clear();

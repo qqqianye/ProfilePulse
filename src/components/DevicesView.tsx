@@ -250,33 +250,38 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3">
-                    <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5">
-                      <Shield className="h-3.5 w-3.5 text-blue-600" />
-                      <span className="text-[11px] text-slate-600">默认配置</span>
-                      <select
-                        value={defaultAction}
-                        onChange={(e) => handleUpdateDefaultBinding(dev.deviceId, e.target.value)}
-                        title="未命中任何应用规则时自动回退到此动作"
-                        className="rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-800 outline-none focus:border-blue-500"
-                      >
-                        <option value="">不切换</option>
-                        {actionIds.map((act) => (
-                          <option key={act} value={act}>
-                            {act}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                  <button
+                    onClick={() => handleDeleteDevice(dev.deviceId)}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                    title="删除设备"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
 
-                    <button
-                      onClick={() => handleDeleteDevice(dev.deviceId)}
-                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                      title="删除设备"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                {/* Default Fallback Profile with clear description */}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2.5">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800">
+                      <Shield className="h-3.5 w-3.5 text-blue-600" />
+                      默认配置（未命中规则时回退）
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      前台窗口未命中任何应用规则时，经过回退防抖延迟后自动切换到该动作；选「不切换」则保持当前挡位不变。
+                    </p>
                   </div>
+                  <select
+                    value={defaultAction}
+                    onChange={(e) => handleUpdateDefaultBinding(dev.deviceId, e.target.value)}
+                    className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-blue-500"
+                  >
+                    <option value="">不切换</option>
+                    {actionIds.map((act) => (
+                      <option key={act} value={act}>
+                        {act}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div className="space-y-2">

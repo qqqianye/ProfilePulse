@@ -21,6 +21,7 @@ export const api = {
   setPaused: (paused: boolean) => invoke<RuntimeSnapshot>('set_paused', { paused }),
   setLockedRule: (ruleId: string | null) =>
     invoke<RuntimeSnapshot>('set_locked_rule', { ruleId }),
+  quitApp: () => invoke<void>('quit_app'),
   clearLogs: () => invoke<void>('clear_logs'),
   getLogFilePath: () => invoke<string>('get_log_file_path'),
   exportLogsToPath: (destPath: string) =>

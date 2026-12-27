@@ -6,6 +6,7 @@ import {
   Info,
   Pause,
   Play,
+  Power,
   Settings as SettingsIcon,
   Zap,
 } from 'lucide-react';
@@ -16,6 +17,7 @@ interface SidebarProps {
   onSelectTab: (tab: NavTab) => void;
   paused: boolean;
   onTogglePause: () => void;
+  onQuitApp: () => void;
   deviceCount: number;
   ruleCount: number;
 }
@@ -34,6 +36,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectTab,
   paused,
   onTogglePause,
+  onQuitApp,
   deviceCount,
   ruleCount,
 }) => {
@@ -83,7 +86,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         })}
       </nav>
 
-      <div className="space-y-3 border-t border-slate-200 pt-4">
+      <div className="space-y-2.5 border-t border-slate-200 pt-4">
         <button
           onClick={onTogglePause}
           className={`flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
@@ -105,8 +108,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </button>
 
+        <button
+          onClick={onQuitApp}
+          className="flex w-full items-center justify-center gap-2 rounded-lg bg-white px-3 py-2 text-xs font-medium text-rose-600 ring-1 ring-rose-200 transition-colors hover:bg-rose-50 hover:text-rose-700"
+          title="彻底退出程序与后台托盘进程"
+        >
+          <Power className="h-3.5 w-3.5" />
+          完全退出
+        </button>
+
         <div className="rounded-lg bg-slate-50 px-2.5 py-2 text-[11px] leading-relaxed text-slate-500">
-          关闭窗口后程序会在系统托盘继续运行，点击托盘图标可重新打开界面。
+          关闭窗口后会在系统托盘继续运行；如需彻底结束进程，请点击上方「完全退出」。
         </div>
       </div>
     </aside>
