@@ -12,24 +12,14 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum HidError {
+    #[error("当前用户已切离本地控制台，已停止发送")]
+    SessionChanged,
     #[error("Device not connected or sleeping (no matching HID interface found)")]
     DeviceNotFound,
     #[error("Invalid matcher or packet config: {0}")]
     InvalidConfig(String),
     #[error("HID I/O error: {0}")]
     Io(String),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectedHidDevice {
-    pub vid: String,
-    pub pid: String,
-    pub usage_page: String,
-    pub usage: String,
-    pub product_name: String,
-    pub manufacturer: String,
-    pub path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -40,13 +30,16 @@ pub struct HidSendStats {
 
 /// Abstract HID I/O trait so all execution & wake-retry logic is unit-testable without hardware.
 pub trait HidExecutor: Send + Sync {
+    fn active_console_generation(&self) -> Option<u32> {
+        Some(0)
+    }
+
     fn send_packets(
         &self,
+        generation: u32,
         matchers: &[HidMatcher],
         packets: &[HidPacket],
     ) -> Result<HidSendStats, HidError>;
-
-    fn enumerate_devices(&self) -> Result<Vec<ConnectedHidDevice>, HidError>;
 }
 
 /// Native `hidapi` executor using short-lived device handles and a cached device path map:
@@ -138,8 +131,14 @@ impl Default for HidApiExecutor {
 }
 
 impl HidExecutor for HidApiExecutor {
+    #[cfg(target_os = "windows")]
+    fn active_console_generation(&self) -> Option<u32> {
+        crate::platform::windows::active_console_generation()
+    }
+
     fn send_packets(
         &self,
+        generation: u32,
         matchers: &[HidMatcher],
         packets: &[HidPacket],
     ) -> Result<HidSendStats, HidError> {
@@ -157,12 +156,19 @@ impl HidExecutor for HidApiExecutor {
             wire_packets.push((pkt.packet_type, pkt.delay_ms, wire));
         }
 
+        if self.active_console_generation() != Some(generation) {
+            return Err(HidError::SessionChanged);
+        }
         let (device, matched_transport) = self.open_matching_device(matchers)?;
 
         let mut sent = 0usize;
         for (packet_type, delay_ms, wire) in wire_packets {
             if delay_ms > 0 {
                 thread::sleep(Duration::from_millis(delay_ms));
+            }
+            // 多包动作的延迟期间可能已切换用户，剩余报文交给新会话重新决策。
+            if self.active_console_generation() != Some(generation) {
+                return Err(HidError::SessionChanged);
             }
             match packet_type {
                 HidReportType::Output => {
@@ -185,33 +191,6 @@ impl HidExecutor for HidApiExecutor {
             matched_transport,
             packets_sent: sent,
         })
-    }
-
-    fn enumerate_devices(&self) -> Result<Vec<ConnectedHidDevice>, HidError> {
-        let mut api_guard = self.api.lock().unwrap();
-        if api_guard.is_none() {
-            #[allow(deprecated)]
-            let created =
-                hidapi::HidApi::new_without_enumerate().map_err(|e| HidError::Io(e.to_string()))?;
-            *api_guard = Some(created);
-        }
-        let api = api_guard.as_mut().unwrap();
-        api.refresh_devices()
-            .map_err(|e| HidError::Io(e.to_string()))?;
-
-        let mut out = Vec::new();
-        for d in api.device_list() {
-            out.push(ConnectedHidDevice {
-                vid: crate::config::format_hex_u16(d.vendor_id()),
-                pid: crate::config::format_hex_u16(d.product_id()),
-                usage_page: crate::config::format_hex_u16(d.usage_page()),
-                usage: crate::config::format_hex_u16(d.usage()),
-                product_name: d.product_string().unwrap_or("Unknown HID").to_string(),
-                manufacturer: d.manufacturer_string().unwrap_or("").to_string(),
-                path: d.path().to_string_lossy().to_string(),
-            });
-        }
-        Ok(out)
     }
 }
 
@@ -410,23 +389,6 @@ impl HidDispatchManager {
         }
     }
 
-    /// Execute an action on a device with idempotency check and sleep-to-pending fallback.
-    pub fn apply_action(
-        &mut self,
-        device: &DeviceConfig,
-        action_id: &str,
-        force: bool,
-        executor: &dyn HidExecutor,
-    ) -> DispatchOutcome {
-        match self.prepare_action(device, action_id, force) {
-            PrepareDispatch::Immediate(outcome) => outcome,
-            PrepareDispatch::Execute { matchers, packets } => {
-                let res = executor.send_packets(&matchers, &packets);
-                self.commit_action(&device.device_id, action_id, res)
-            }
-        }
-    }
-
     /// Collect due pending actions under lock (respecting `min_interval_ms` throttle)
     /// so callers can execute HID I/O without holding `hid_manager` locks.
     pub fn collect_due_pending(
@@ -464,39 +426,29 @@ impl HidDispatchManager {
         }
         work
     }
-
-    /// Called when an on-demand wake event (WM_INPUT / WM_DEVICECHANGE) fires.
-    /// Rate-limited by `min_interval_ms` to avoid flooding HID writes during rapid mouse movement.
-    pub fn retry_pending(
-        &mut self,
-        devices: &[DeviceConfig],
-        executor: &dyn HidExecutor,
-        now_ms: u64,
-        min_interval_ms: u64,
-    ) -> Vec<(String, String, DispatchOutcome)> {
-        let work = self.collect_due_pending(devices, now_ms, min_interval_ms);
-        let mut results = Vec::new();
-        for (dev, action_id) in work {
-            let outcome = self.apply_action(&dev, &action_id, true, executor);
-            results.push((dev.device_id, action_id, outcome));
-        }
-        results
-    }
 }
 
 type SentPackets = Vec<(String, Vec<HidPacket>)>;
 
 /// Mock HID executor for automated testing and non-hardware environments.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MockHidExecutor {
     pub online: Arc<Mutex<bool>>,
+    pub console_generation: Arc<Mutex<Option<u32>>>,
     pub sent_log: Arc<Mutex<SentPackets>>,
+}
+
+impl Default for MockHidExecutor {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl MockHidExecutor {
     pub fn new(online: bool) -> Self {
         Self {
             online: Arc::new(Mutex::new(online)),
+            console_generation: Arc::new(Mutex::new(Some(0))),
             sent_log: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -511,11 +463,19 @@ impl MockHidExecutor {
 }
 
 impl HidExecutor for MockHidExecutor {
+    fn active_console_generation(&self) -> Option<u32> {
+        *self.console_generation.lock().unwrap()
+    }
+
     fn send_packets(
         &self,
+        generation: u32,
         matchers: &[HidMatcher],
         packets: &[HidPacket],
     ) -> Result<HidSendStats, HidError> {
+        if self.active_console_generation() != Some(generation) {
+            return Err(HidError::SessionChanged);
+        }
         if matchers.is_empty() {
             return Err(HidError::InvalidConfig("Device has no matchers".into()));
         }
@@ -539,18 +499,6 @@ impl HidExecutor for MockHidExecutor {
             packets_sent: packets.len(),
         })
     }
-
-    fn enumerate_devices(&self) -> Result<Vec<ConnectedHidDevice>, HidError> {
-        Ok(vec![ConnectedHidDevice {
-            vid: "0x373b".into(),
-            pid: "0x101b".into(),
-            usage_page: "0xff02".into(),
-            usage: "0x0002".into(),
-            product_name: "Generic Wireless Mouse (Mock)".into(),
-            manufacturer: "MockVendor".into(),
-            path: "mock://wireless-mouse".into(),
-        }])
-    }
 }
 
 #[cfg(test)]
@@ -558,6 +506,35 @@ mod tests {
     use super::*;
     use crate::config::{HidMatcher, HidPacket, HidReportType};
     use std::collections::BTreeMap;
+
+    // 与 runtime 的真实流程一致：加锁判断、释放锁后发送、再加锁提交结果。
+    fn dispatch(
+        mgr: &mut HidDispatchManager,
+        dev: &DeviceConfig,
+        action_id: &str,
+        force: bool,
+        executor: &dyn HidExecutor,
+    ) -> DispatchOutcome {
+        match mgr.prepare_action(dev, action_id, force) {
+            PrepareDispatch::Immediate(outcome) => outcome,
+            PrepareDispatch::Execute { matchers, packets } => {
+                let result = executor.send_packets(0, &matchers, &packets);
+                mgr.commit_action(&dev.device_id, action_id, result)
+            }
+        }
+    }
+
+    fn retry_due(
+        mgr: &mut HidDispatchManager,
+        devices: &[DeviceConfig],
+        executor: &dyn HidExecutor,
+        now_ms: u64,
+    ) -> Vec<DispatchOutcome> {
+        mgr.collect_due_pending(devices, now_ms, 250)
+            .into_iter()
+            .map(|(dev, action_id)| dispatch(mgr, &dev, &action_id, true, executor))
+            .collect()
+    }
 
     fn sample_test_device() -> DeviceConfig {
         let mut actions = BTreeMap::new();
@@ -599,7 +576,7 @@ mod tests {
         let mock = MockHidExecutor::new(true);
         let mut mgr = HidDispatchManager::new();
 
-        let first = mgr.apply_action(&dev, "profile_2", false, &mock);
+        let first = dispatch(&mut mgr, &dev, "profile_2", false, &mock);
         assert!(matches!(
             first,
             DispatchOutcome::Applied {
@@ -609,7 +586,7 @@ mod tests {
         ));
         assert_eq!(mock.sent_count(), 1);
 
-        let second = mgr.apply_action(&dev, "profile_2", false, &mock);
+        let second = dispatch(&mut mgr, &dev, "profile_2", false, &mock);
         assert_eq!(second, DispatchOutcome::SkippedIdempotent);
         assert_eq!(mock.sent_count(), 1);
     }
@@ -622,30 +599,30 @@ mod tests {
         let mut mgr = HidDispatchManager::new();
 
         // Attempt switch while asleep -> deferred to pending_action
-        let res = mgr.apply_action(&dev, "profile_3", false, &mock);
+        let res = dispatch(&mut mgr, &dev, "profile_3", false, &mock);
         assert!(matches!(res, DispatchOutcome::DeferredPending { .. }));
         assert!(mgr.has_pending());
         assert_eq!(mock.sent_count(), 0);
 
         // Wake event arrives while mouse is still waking -> fails, still pending
-        let r1 = mgr.retry_pending(&devices, &mock, 1000, 250);
+        let r1 = retry_due(&mut mgr, &devices, &mock, 1000);
         assert_eq!(r1.len(), 1);
         assert!(mgr.has_pending());
 
         // Throttled wake event 100ms later -> skipped (no HID spam)
-        let r2 = mgr.retry_pending(&devices, &mock, 1100, 250);
+        let r2 = retry_due(&mut mgr, &devices, &mock, 1100);
         assert!(r2.is_empty());
 
         // Mouse wakes up, next wake event after throttle window -> succeeds & clears pending!
         mock.set_online(true);
-        let r3 = mgr.retry_pending(&devices, &mock, 1300, 250);
+        let r3 = retry_due(&mut mgr, &devices, &mock, 1300);
         assert_eq!(r3.len(), 1);
-        assert!(matches!(r3[0].2, DispatchOutcome::Applied { .. }));
+        assert!(matches!(r3[0], DispatchOutcome::Applied { .. }));
         assert!(!mgr.has_pending());
         assert_eq!(mock.sent_count(), 1);
 
         // Subsequent switch to same profile is now idempotently skipped!
-        let r4 = mgr.apply_action(&dev, "profile_3", false, &mock);
+        let r4 = dispatch(&mut mgr, &dev, "profile_3", false, &mock);
         assert_eq!(r4, DispatchOutcome::SkippedIdempotent);
         assert_eq!(mock.sent_count(), 1);
     }
@@ -667,11 +644,11 @@ mod tests {
         let mock = MockHidExecutor::new(true);
         let mut mgr = HidDispatchManager::new();
 
-        let res_empty = mgr.apply_action(&dev, "empty_action", false, &mock);
+        let res_empty = dispatch(&mut mgr, &dev, "empty_action", false, &mock);
         assert!(matches!(res_empty, DispatchOutcome::Failed { .. }));
         assert!(!mgr.has_pending());
 
-        let res_bad = mgr.apply_action(&dev, "bad_hex", false, &mock);
+        let res_bad = dispatch(&mut mgr, &dev, "bad_hex", false, &mock);
         assert!(matches!(res_bad, DispatchOutcome::Failed { .. }));
         assert!(!mgr.has_pending());
     }

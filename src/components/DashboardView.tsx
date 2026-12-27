@@ -209,10 +209,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <Monitor className="h-4 w-4 text-slate-400" />
           </div>
           <div
-            className="select-text mt-2 truncate font-mono text-base font-semibold text-slate-900"
+            className="select-text mt-2 truncate text-base font-semibold text-slate-900"
             title={snapshot.currentApp?.processName ?? undefined}
           >
-            {snapshot.currentApp?.processName ?? '等待窗口切换'}
+            {snapshot.currentApp ? (
+              <span className="font-mono">{snapshot.currentApp.processName}</span>
+            ) : (
+              '等待窗口切换'
+            )}
           </div>
           <div className="select-text mt-1 break-words text-[11px] leading-snug text-slate-500">
             {snapshot.currentApp?.windowTitle?.trim() ||

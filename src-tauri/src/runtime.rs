@@ -29,7 +29,7 @@ const VERIFY_WATCHDOG_DELAY_MS: u64 = 1_800;
 const SNIFFER_TIMER_STEP_MS: u64 = 50;
 const CONFLICT_CACHE_TTL: Duration = Duration::from_secs(3);
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -346,11 +346,12 @@ impl CoreRuntime {
 
     async fn send_packets(
         &self,
+        generation: u32,
         matchers: Vec<HidMatcher>,
         packets: Vec<HidPacket>,
     ) -> Result<crate::hid::HidSendStats, HidError> {
         let executor = Arc::clone(&self.hid_executor);
-        tokio::task::spawn_blocking(move || executor.send_packets(&matchers, &packets))
+        tokio::task::spawn_blocking(move || executor.send_packets(generation, &matchers, &packets))
             .await
             .map_err(|e| HidError::Io(e.to_string()))?
     }
@@ -361,9 +362,13 @@ impl CoreRuntime {
         matchers: Vec<HidMatcher>,
         packets: Vec<HidPacket>,
     ) -> Result<crate::hid::HidSendStats, HidError> {
+        let generation = self
+            .hid_executor
+            .active_console_generation()
+            .ok_or(HidError::SessionChanged)?;
         let _guards = self.lock_interfaces(&matchers, false).await;
         let keys: Vec<_> = matchers.iter().filter_map(|m| m.key().ok()).collect();
-        let result = self.send_packets(matchers, packets).await;
+        let result = self.send_packets(generation, matchers, packets).await;
         let cfg = self.config.lock().unwrap();
         let mut mgr = self.hid_manager.lock().unwrap();
         for dev in &cfg.devices {
@@ -385,9 +390,11 @@ impl CoreRuntime {
         force: bool,
         wake: bool,
     ) -> Option<DispatchOutcome> {
+        let generation = self.hid_executor.active_console_generation()?;
         let _guards = self.lock_interfaces(&dev.matchers, wake).await?;
         let is_current = |target: &Option<SwitchTarget>, cfg: &AppConfig| {
             !self.needs_sync.load(Ordering::SeqCst)
+                && self.hid_executor.active_console_generation() == Some(generation)
                 && (!self.is_paused() || (!wake && self.get_locked_rule_id().is_some()))
                 && target.as_ref().is_some_and(|t| {
                     t.bindings
@@ -408,12 +415,12 @@ impl CoreRuntime {
         let outcome = match prepared {
             PrepareDispatch::Immediate(outcome) => outcome,
             PrepareDispatch::Execute { matchers, packets } => {
-                let result = self.send_packets(matchers, packets).await;
+                let result = self.send_packets(generation, matchers, packets).await;
                 let cfg = self.config.lock().unwrap();
                 let active = self.active_target.lock().unwrap();
                 let mut mgr = self.hid_manager.lock().unwrap();
                 // 等待硬件时可能已换挡或删除设备，旧结果不能覆盖新的目标及补发队列。
-                if !is_current(&active, &cfg) {
+                if matches!(result, Err(HidError::SessionChanged)) || !is_current(&active, &cfg) {
                     mgr.invalidate_device_actual(&dev.device_id);
                     return None;
                 }
@@ -650,6 +657,7 @@ impl CoreRuntime {
 
                 tokio::select! {
                     Some(app) = fg_rx.recv() => {
+                        if rt.hid_executor.active_console_generation().is_none() { continue; }
                         let cfg = rt.get_config();
                         if !app.is_transient
                             && !DebounceStateMachine::is_ignored(&cfg, &app.process_name)
@@ -680,7 +688,17 @@ impl CoreRuntime {
                         let _ = app_handle.emit("runtime-updated", ());
                     }
                     Some(sig) = wake_rx.recv() => {
-                        if rt.is_paused() || rt.needs_sync.load(Ordering::SeqCst) { continue; }
+                        if sig == WakeSignal::ConsoleDisconnected {
+                            // 切走后清空旧用户的补发队列，保留用户自己的暂停与锁定选择。
+                            debounce.clear_pending();
+                            verify_deadline_ms = None;
+                            rt.hid_manager.lock().unwrap().clear_all_states();
+                            rt.sync_wake_monitor();
+                            let _ = app_handle.emit("runtime-updated", ());
+                            continue;
+                        }
+                        if rt.is_paused() || rt.needs_sync.load(Ordering::SeqCst)
+                            || rt.hid_executor.active_console_generation().is_none() { continue; }
                         if sig == WakeSignal::MouseInput {
                             if debounce.next_deadline_ms().is_some() { continue; }
                             let work = {
@@ -850,6 +868,23 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, DispatchOutcome::Applied { .. }));
         assert!(!rt.hid_manager.lock().unwrap().has_pending());
+        assert!(!wake.is_active());
+
+        // 切走时自动和手动发送都要停下，切回后也不可沿用上次排队的任务。
+        let busy = rt.lock_interfaces(&dev.matchers, false).await.unwrap();
+        let (queued, ()) = tokio::join!(
+            biased;
+            rt.dispatch_single_action(&dev, "fps", true, false),
+            async {
+                *hid.console_generation.lock().unwrap() = None;
+                drop(busy);
+                let inactive = rt.test_packets(dev.matchers.clone(), dev.actions["fps"].clone()).await;
+                assert!(matches!(inactive, Err(HidError::SessionChanged)));
+                *hid.console_generation.lock().unwrap() = Some(1);
+            }
+        );
+        assert!(queued.is_none());
+        assert_eq!(hid.sent_count(), 1);
         assert!(!wake.is_active());
 
         // Trigger pending again, then reset device state + sync_wake_monitor() clears it.

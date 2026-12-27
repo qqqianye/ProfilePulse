@@ -5,6 +5,7 @@ use crate::platform::{
     match_conflicting_process, ConflictingDriverInfo, ForegroundWatcher, RunningAppInfo,
     SystemInspector, WakeMonitor, WakeSignal,
 };
+use crate::runtime::now_epoch_ms;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
@@ -13,7 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use windows::core::{s, w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -25,7 +26,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::RemoteDesktop::{
-    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSRegisterSessionNotification,
+    WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -45,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_DEVICECHANGE, WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_TIMER,
     WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
-    WTS_CONSOLE_CONNECT, WTS_SESSION_UNLOCK,
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_UNLOCK,
 };
 
 const DEVICE_CHANGE_TIMER_ID: usize = 1;
@@ -59,6 +61,18 @@ static FOREGROUND_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<ForegroundApp>
     OnceLock::new();
 static WAKE_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<WakeSignal>>>> = OnceLock::new();
 static WAKE_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+static CONSOLE_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+// 服务与手动启动的托盘都只允许本地控制台用户写设备。切走再切回也要作废上一轮的报文。
+pub(crate) fn active_console_generation() -> Option<u32> {
+    let generation = CONSOLE_GENERATION.load(Ordering::SeqCst);
+    let mut session = 0;
+    unsafe {
+        ProcessIdToSessionId(std::process::id(), &mut session).ok()?;
+        let console = WTSGetActiveConsoleSessionId();
+        (console != u32::MAX && console == session).then_some(generation)
+    }
+}
 
 thread_local! {
     static LAST_FOREGROUND_TITLE: RefCell<Option<(HWND, String)>> = const { RefCell::new(None) };
@@ -92,13 +106,6 @@ fn get_nt_query_system_information() -> Option<NtQuerySystemInformationFn> {
             NtQuerySystemInformationFn,
         >(proc))
     })
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Convert NT device path (e.g. `\Device\HarddiskVolume3\Games\app.exe`) to Win32 path (`C:\Games\app.exe`).
@@ -621,7 +628,10 @@ unsafe extern "system" fn wake_wnd_proc(
         }
         WM_WTSSESSION_CHANGE => {
             let event = wparam.0 as u32;
-            if event == WTS_SESSION_UNLOCK || event == WTS_CONSOLE_CONNECT {
+            if event == WTS_CONSOLE_DISCONNECT {
+                CONSOLE_GENERATION.fetch_add(1, Ordering::SeqCst);
+                emit_wake_signal(WakeSignal::ConsoleDisconnected);
+            } else if event == WTS_SESSION_UNLOCK || event == WTS_CONSOLE_CONNECT {
                 emit_wake_signal(WakeSignal::SessionResumed);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -702,7 +712,9 @@ impl WakeMonitor for WindowsWakeMonitor {
                     }
                 };
 
-                let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+                if let Err(err) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+                    tracing::warn!("注册会话通知失败，切回时可能需要手动同步：{err}");
+                }
                 let _ = ready_tx.send(Ok((tid, hwnd.0 as isize)));
 
                 let mut msg = MSG::default();

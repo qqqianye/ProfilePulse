@@ -217,7 +217,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-700">
             %ProgramFiles%\ProfilePulse
           </code>{' '}
-          目录，开机自动启动并以高权限拉起托盘进程，可避免高权限全屏程序切档受限。更新版本后再次点击「注册并启动服务」即可覆盖更新；注册或卸载时会弹出管理员权限确认（UAC）。
+          目录，开机自动启动并以高权限拉起托盘进程，可避免高权限全屏程序切档受限。更新版本时请先从托盘退出旧版本，再运行新版本并点击「注册并启动服务」覆盖更新；注册或卸载时会弹出管理员权限确认（UAC）。
         </p>
 
         <div className="flex flex-wrap items-center gap-2">

@@ -794,6 +794,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
                     );
                     sleep_interruptible(Duration::from_secs(CRASH_BACKOFF_SECS));
                 }
+            } else if wait == WAIT_TIMEOUT && WTSGetActiveConsoleSessionId() != proc_session {
+                // 快速切换用户后不再等待原会话的托盘（保留其运行），转而为当前会话启动或接管实例。
+                let _ = CloseHandle(h);
+                child_proc = None;
             } else if wait != WAIT_TIMEOUT {
                 let _ = CloseHandle(h);
                 child_proc = None;

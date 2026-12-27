@@ -58,10 +58,8 @@ const INITIAL_STATUS: SnifferStatusSnapshot = {
 };
 
 function hidNumber(input: string): number {
-  const value = input.trim();
-  // 与配置解析一致，纯数字按十进制读，0x 前缀和带字母的值按十六进制读。
-  if (/^\+?\d+$/.test(value)) return Number(value);
-  const hex = value.replace(/^0x/i, '').replace(/^\+/, '');
+  // 与后端配置解析一致：一律按十六进制读，0x 前缀可省略。
+  const hex = input.trim().replace(/^0x/i, '');
   return /^[0-9a-f]+$/i.test(hex) ? Number(`0x${hex}`) : NaN;
 }
 
@@ -161,24 +159,8 @@ export const SnifferWizardModal: React.FC<SnifferWizardModalProps> = ({
       })
       .catch(() => {});
 
-    const poll = window.setInterval(() => {
-      api
-        .snifferGetStatus()
-        .then((snap) => {
-          if (active) setStatus(snap);
-        })
-        .catch(() => {});
-      api
-        .isSnifferBrowserOpen()
-        .then((open) => {
-          if (active) setBrowserOpen(open);
-        })
-        .catch(() => {});
-    }, 500);
-
     return () => {
       active = false;
-      window.clearInterval(poll);
       unlisten?.();
       api.closeSnifferBrowser().catch(() => {});
       api.snifferReset().catch(() => {});

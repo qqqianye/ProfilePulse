@@ -1,8 +1,9 @@
+use crate::runtime::now_epoch_ms;
 use crate::runtime::CoreRuntime;
 use crate::sniffer::{CapturedRawPacket, SnifferBridgePing, WEBHID_HOOK_SCRIPT};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::{
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
@@ -14,13 +15,6 @@ const MAX_PACKET_HEX_CHARS: usize = 4096;
 const MAX_PRODUCT_NAME_CHARS: usize = 128;
 
 static SNIFFER_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 fn is_allowed_sniffer_url(parsed: &Url) -> bool {
     match parsed.scheme() {

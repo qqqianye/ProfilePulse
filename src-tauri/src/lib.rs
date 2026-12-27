@@ -20,6 +20,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuil
 use tauri_plugin_autostart::MacosLauncher;
 
 const MAIN_WINDOW_LABEL: &str = "main";
+const APP_ICON: Image<'static> = tauri::include_image!("icons/32x32.png");
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 
 pub struct TrayPauseMenuState(pub Mutex<MenuItem<tauri::Wry>>);
@@ -103,12 +104,7 @@ pub fn open_or_focus_main_window(app: &AppHandle) {
             .focused(true)
             .center();
 
-    let build_res = match Image::from_bytes(include_bytes!("../icons/32x32.png")) {
-        Ok(icon) => builder.icon(icon).and_then(|b| b.build()),
-        Err(_) => builder.build(),
-    };
-
-    match build_res {
+    match builder.icon(APP_ICON).and_then(|b| b.build()) {
         Ok(win) => {
             let win_for_events = win.clone();
             win.on_window_event(move |event| {
@@ -226,6 +222,20 @@ pub fn run() {
                 );
                 return;
             }
+            // 从另一路径启动的通常是新版本。它会直接退出，必须提示用户先退出旧托盘，否则升级不会生效。
+            let running = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
+            let launched = argv.first().and_then(|p| std::fs::canonicalize(p).ok());
+            if let (Some(running), Some(launched)) = (running, launched) {
+                if running != launched {
+                    tracing::warn!("Second instance from another path: {:?}", launched);
+                    let msg = format!(
+                        "ProfilePulse 已在运行：\n{}\n\n如需运行或注册新版本：\n{}\n请先在托盘菜单中选择「退出」，再重新启动新版本。",
+                        running.display(),
+                        launched.display()
+                    );
+                    std::thread::spawn(move || show_dialog("ProfilePulse", &msg, false));
+                }
+            }
             tracing::info!("Second instance detected; focusing main window.");
             open_or_focus_main_window(app);
         }))
@@ -280,7 +290,8 @@ pub fn run() {
             app.manage(TrayPauseMenuState(Mutex::new(toggle_item)));
             let rt_menu = Arc::clone(&runtime_for_tray);
 
-            let mut tray_builder = TrayIconBuilder::new()
+            TrayIconBuilder::new()
+                .icon(APP_ICON)
                 .tooltip("ProfilePulse - 外设配置自动切换")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -307,14 +318,8 @@ pub fn run() {
                     {
                         open_or_focus_main_window(tray.app_handle());
                     }
-                });
-
-            if let Ok(icon) = Image::from_bytes(include_bytes!("../icons/32x32.png")) {
-                tray_builder = tray_builder.icon(icon);
-            } else if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
-            }
-            tray_builder.build(app)?;
+                })
+                .build(app)?;
             tracing::info!("System tray icon initialized.");
 
             runtime_for_setup.start_background_loop(app.handle().clone());

@@ -6,6 +6,7 @@ use crate::config::{
 use crate::hid::DispatchOutcome;
 use crate::logger;
 use crate::platform::RunningAppInfo;
+use crate::runtime::now_epoch_ms;
 use crate::runtime::{CoreRuntime, RuntimeSnapshot};
 use crate::sniffer::SnifferStatusSnapshot;
 use crate::webview_sniffer;
@@ -13,16 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt;
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 /// Synchronize OS autostart state only when the desired state differs from the current state,
 /// preventing `disable()` from failing with `os error 2` when the Run registry value is absent.

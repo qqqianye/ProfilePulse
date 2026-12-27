@@ -29,6 +29,7 @@ pub struct ConflictingDriverInfo {
 pub enum WakeSignal {
     MouseInput,
     DeviceChange,
+    ConsoleDisconnected,
     SessionResumed,
 }
 

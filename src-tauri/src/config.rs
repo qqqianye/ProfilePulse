@@ -365,34 +365,23 @@ pub struct AppRule {
     pub bindings: Vec<RuleBinding>,
 }
 
-pub fn parse_hex_u16(input: &str) -> Result<u16, ConfigError> {
+// VID/PID、Usage 和 Report ID 一律按十六进制读，0x 前缀可省略，与设备管理器里显示的 ID 一致。
+fn strip_hex_prefix(input: &str) -> &str {
     let trimmed = input.trim();
-    let stripped = trimmed
+    trimmed
         .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"));
-    match stripped {
-        Some(hex) => u16::from_str_radix(hex, 16)
-            .map_err(|e| ConfigError::InvalidHex(input.to_string(), e.to_string())),
-        None => trimmed
-            .parse::<u16>()
-            .or_else(|_| u16::from_str_radix(trimmed, 16))
-            .map_err(|e| ConfigError::InvalidHex(input.to_string(), e.to_string())),
-    }
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed)
+}
+
+pub fn parse_hex_u16(input: &str) -> Result<u16, ConfigError> {
+    u16::from_str_radix(strip_hex_prefix(input), 16)
+        .map_err(|e| ConfigError::InvalidHex(input.to_string(), e.to_string()))
 }
 
 pub fn parse_hex_u8(input: &str) -> Result<u8, ConfigError> {
-    let trimmed = input.trim();
-    let stripped = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"));
-    match stripped {
-        Some(hex) => u8::from_str_radix(hex, 16)
-            .map_err(|e| ConfigError::InvalidHex(input.to_string(), e.to_string())),
-        None => trimmed
-            .parse::<u8>()
-            .or_else(|_| u8::from_str_radix(trimmed, 16))
-            .map_err(|e| ConfigError::InvalidHex(input.to_string(), e.to_string())),
-    }
+    u8::from_str_radix(strip_hex_prefix(input), 16)
+        .map_err(|e| ConfigError::InvalidHex(input.to_string(), e.to_string()))
 }
 
 pub fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, ConfigError> {
@@ -594,6 +583,13 @@ mod tests {
         assert!(parse_hex_bytes("abc").is_err());
         assert!(parse_hex_bytes("zz").is_err());
         assert!(parse_hex_u16("0xgggg").is_err());
+    }
+
+    #[test]
+    fn hid_ids_without_prefix_are_hex() {
+        assert_eq!(parse_hex_u16("1532").unwrap(), 0x1532);
+        assert_eq!(parse_hex_u16(" 0X046d ").unwrap(), 0x046d);
+        assert_eq!(parse_hex_u8("10").unwrap(), 0x10);
     }
 
     #[test]

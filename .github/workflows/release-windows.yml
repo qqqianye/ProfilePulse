@@ -34,13 +34,13 @@ jobs:
           npm run build
 
       - name: Run Clippy lints
-        run: cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml --features custom-protocol -- -D warnings
+        run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml --features custom-protocol -- -D warnings
 
       - name: Run Rust tests
-        run: cargo test --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 
       - name: Build single-file Windows executable (MSVC static WebView2Loader)
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+        run: cargo build --locked --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 
       - name: Stage portable executable
         shell: pwsh

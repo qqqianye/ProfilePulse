@@ -55,7 +55,6 @@ struct PendingFallback {
 #[derive(Debug, Default)]
 pub struct DebounceStateMachine {
     pending_fallback: Option<PendingFallback>,
-    last_effective_target: Option<SwitchTarget>,
 }
 
 impl DebounceStateMachine {
@@ -91,14 +90,12 @@ impl DebounceStateMachine {
         let target = match_rule(config, &app);
         if !target.is_default {
             self.pending_fallback = None;
-            self.last_effective_target = Some(target.clone());
             return EngineDecision::ApplyImmediately { app, target };
         }
 
         let debounce_ms = config.settings.fallback_debounce_ms;
         if debounce_ms == 0 {
             self.pending_fallback = None;
-            self.last_effective_target = Some(target.clone());
             return EngineDecision::ApplyImmediately { app, target };
         }
 
@@ -129,7 +126,6 @@ impl DebounceStateMachine {
 
         if is_due {
             let pending = self.pending_fallback.take()?;
-            self.last_effective_target = Some(pending.target.clone());
             Some(EngineDecision::ApplyImmediately {
                 app: pending.app,
                 target: pending.target,
@@ -145,10 +141,6 @@ impl DebounceStateMachine {
 
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.pending_fallback.as_ref().map(|p| p.deadline_ms)
-    }
-
-    pub fn last_effective_target(&self) -> Option<&SwitchTarget> {
-        self.last_effective_target.as_ref()
     }
 }
 
