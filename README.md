@@ -6,9 +6,6 @@
 
 ```text
 profilepulse/
-├── release/                     # 绿色便携版可执行文件（直接双击运行，无需安装）
-│   ├── ProfilePulse.exe
-│   └── WebView2Loader.dll
 ├── src/                         # React + TypeScript + Tailwind CSS 前端界面
 ├── src-tauri/                   # Rust 核心引擎、Win32 监听、HID 回放、Windows 服务支持
 ├── .github/workflows/           # Windows 便携版构建工作流
@@ -17,9 +14,9 @@ profilepulse/
 
 ## 快速使用（绿色免安装）
 
-1. 解压后进入 `release/` 目录，直接双击 `ProfilePulse.exe` 运行（需确保 `WebView2Loader.dll` 与 `ProfilePulse.exe` 在同一目录）。
-2. 打开「设备与动作」→「抓包录制动作」，输入外设网页驱动网址，连接设备后按提示录制切换动作并保存。
-3. 打开「自动规则」，为常用程序绑定对应的外设动作，并配置未命中规则时的默认配置。
+1. 直接双击 `ProfilePulse.exe` 运行，无需安装。
+2. 打开「设备与动作」→「抓包录制动作」，输入外设网页驱动网址，连接设备后按提示录制切换动作并保存，同时可在每个设备卡片上设置默认回退配置。
+3. 打开「应用规则」，为常用程序绑定对应的外设动作。
 4. 关闭或最小化主窗口后程序仅保留轻量托盘进程在后台运行，点击托盘图标可随时重新打开设置界面。
 
 ## 主要功能
@@ -49,7 +46,7 @@ npm run build
 cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 ```
 
-在 Windows（MSVC 工具链）或 GitHub Actions 上编译时，`WebView2LoaderStatic.lib` 会自动静态合并进 `ProfilePulse.exe`，单文件即可直接运行，无需附带 `WebView2Loader.dll`；若在 Linux 上使用 MinGW 交叉编译，则需要与 `WebView2Loader.dll` 同目录放置。
+编译完成后，可执行文件位于 `src-tauri/target/release/profilepulse.exe`，重命名为 `ProfilePulse.exe` 即可直接运行。
 
 ### 运行单元测试
 
